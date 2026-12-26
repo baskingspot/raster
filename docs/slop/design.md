@@ -22,6 +22,40 @@ that the stroke uses, so a long curve can put a dash a small part of a pixel
 too far along. A dash that reaches the end of a closed path joins the first one
 instead of ending in a cap. Take up to eight lengths and refuse more.
 
+A `GrowingScratch` takes any number of lengths.
+
+## Growing storage
+
+An icon has a known size, so `Workspace` can refuse what does not fit. A
+renderer for any SVG can't. `GrowingScratch` serves the same `fill` and `stroke`
+with 32-bit edge indices and strips. Keep it a separate type: at 16 bits an edge
+and a crossing are a sixth and a quarter smaller, and Framezero needs nothing
+more. The scratch owns the allocator, so the calls look the same for both.
+
+Paint the same bytes as a `Workspace` for every path that fits in one. Even an
+edge beside the mask can split a group of strips and so change how a tie is
+rounded. So up to 65,535 edges, with coordinates up to 2²⁰, make exactly the
+edges that a `Workspace` makes. Only beyond that leave out what the mask doesn't
+show:
+
+- Cut a line longer than 2³² to the mask, and move what lies beside it to a
+  vertical line there. This keeps every winding number. Do it in f128, because
+  f64 loses the pixel when an endpoint is 10²⁰ away.
+- Halve a curve until a piece is nearly flat, or its hull misses the mask. Then
+  its chord does for a fill, and a stroke stops with a butt end and goes on
+  behind it. This works in f64, so a curve that reaches past 2⁴⁰ loses precision.
+- Move over whole patterns of dashes in a step where a line is out of view. A
+  curve still takes its steps there, because the length decides where its dashes
+  are, so a dashed curve that reaches past about 10¹⁰ runs out of work.
+
+Drop edges above and below the mask only when the storage is full. Checking each
+edge instead would slow down icons, which rarely have any.
+
+Two limits bound a call. `edges` counts what reaches a row of the mask, and so
+bounds the memory. `work` counts steps along curves, joins and dashes, and then
+the rows that edges cross, before the first pixel is written. The same path gives
+the same error no matter how far the storage has grown.
+
 ## Glyphs
 
 Share bounded edge storage with SVG, but integrate glyph coverage between

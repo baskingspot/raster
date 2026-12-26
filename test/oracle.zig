@@ -1,5 +1,7 @@
 //! Python supplies exactly representable coordinates and marks contour starts.
 
+const std = @import("std");
+
 const raster = @import("raster");
 
 const Vertex = extern struct { x: f32, y: f32, start: u8 };
@@ -47,13 +49,19 @@ export fn paint(
         );
         return true;
     }
-    raster.fill(&scratch, commands[0 .. len + 1], if (rule == 1) .even_odd else .nonzero, .{
+    const mask: raster.Mask = .{
         .pixels = pixels[0 .. side * side],
         .width = side,
         .height = side,
         .stride = side,
         .left = left,
         .top = top,
-    }) catch return false;
+    };
+    const fill_rule: raster.Rule = if (rule & 1 == 1) .even_odd else .nonzero;
+    if (rule & 4 != 0) {
+        var growing: raster.GrowingScratch = .init(std.heap.smp_allocator, .{});
+        defer growing.deinit();
+        raster.fill(&growing, commands[0 .. len + 1], fill_rule, mask) catch return false;
+    } else raster.fill(&scratch, commands[0 .. len + 1], fill_rule, mask) catch return false;
     return true;
 }

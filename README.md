@@ -2,7 +2,7 @@
 
 A path rasterizer in Zig: fills and strokes to 8-bit coverage masks, with no C.
 
-It paints the glyphs, icons and canvas paths of [Framezero](https://tangled.org/rockorager.dev/framezero). Paths hold lines, quadratic and cubic curves. Fills are nonzero or even-odd. Strokes have caps, joins, a miter limit and dashes. `fill` and `stroke` allocate nothing and take their storage from the caller, and an error leaves the mask as it was.
+It paints the glyphs, icons and canvas paths of [Framezero](https://tangled.org/rockorager.dev/framezero). Paths hold lines, quadratic and cubic curves. Fills are nonzero or even-odd. Strokes have caps, joins, a miter limit and dashes. `fill` and `stroke` take their storage from the caller and allocate only if it is a `GrowingScratch`, and an error leaves the mask as it was.
 
 ```zig
 const raster = @import("raster");
@@ -23,6 +23,7 @@ This project is incubating. It is unstable and its API will change, so pin a com
 
 - `fill` and `stroke` paint a path into a `Mask`, with 32 sample strips per row and exact horizontal coverage within each.
 - `Scratch` holds 512 commands, 2,048 edges and masks up to 256 × 256. `Workspace` makes one with other limits. A path that needs more gets `error.PathCapacity`.
+- `GrowingScratch` lifts the limits: it grows with an allocator you pass, and takes any number of commands, edges and dashes, coordinates at any distance and masks thousands of pixels wide. It paints the same pixels as a `Workspace` that holds the path. `GrowingScratch.Limits` bounds the memory and the time of each call, and a path that needs more gets `error.PathCapacity`.
 - `Glyph` integrates the exact area of a nonzero outline instead of sampling it. `GlyphScratch` is storage that grows with an allocator you pass.
 
 ## Install

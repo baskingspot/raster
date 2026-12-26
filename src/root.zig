@@ -59,28 +59,36 @@ const samples = 32;
 // of a glyph cannot affect a later stem. Even edges_max * samples fits.
 const area_unit = 1 << 40;
 const Vec = @Vector(2, f64);
-pub const Edge = struct {
-    low: [2]f64,
-    high: [2]f64,
-    delta: i32,
-    next: u16 = undefined,
-    end: u16 = none, // Glyph continuation, overwritten with end strip when sampled.
-};
+pub const Edge = EdgeOf(u16);
+fn EdgeOf(comptime Index: type) type {
+    return struct {
+        low: [2]f64,
+        high: [2]f64,
+        delta: i32,
+        next: Index = undefined,
+        // Glyph continuation, overwritten with end strip when sampled.
+        end: Index = math.maxInt(Index),
+    };
+}
 pub const Edges = std.ArrayList(Edge);
 const Column = struct { full: i64 = 0, part: i64 = 0 };
 const none = math.maxInt(u16);
-const Crossing = struct {
-    x: [2]f64,
-    delta: i32,
-    index: u16,
-    end: u16,
+const Crossing = CrossingOf(u16);
+fn CrossingOf(comptime Index: type) type {
+    return struct {
+        const Self = @This();
+        x: [2]f64,
+        delta: i32,
+        index: Index,
+        end: Index,
 
-    fn before(_: void, a: Crossing, b: Crossing) bool {
-        // Ties at the first sample must not split a strip group differently
-        // depending on the order inherited from the previous row.
-        return a.x[0] < b.x[0] or (a.x[0] == b.x[0] and a.x[1] < b.x[1]);
-    }
-};
+        fn before(_: void, a: Self, b: Self) bool {
+            // Ties at the first sample must not split a strip group differently
+            // depending on the order inherited from the previous row.
+            return a.x[0] < b.x[0] or (a.x[0] == b.x[0] and a.x[1] < b.x[1]);
+        }
+    };
+}
 
 /// Pass undefined storage, disjoint from commands and pixels. Reuse between fills.
 pub const Scratch = Workspace(commands_max, edges_max, side_max);
@@ -127,14 +135,259 @@ pub const GlyphScratch = struct {
         try replace(gpa, &self.breaks, height);
         try replace(gpa, &self.coverage, width + 1);
     }
+};
 
-    fn replace(gpa: Allocator, slice: anytype, count: usize) !void {
-        if (slice.len >= count) return;
-        const next = try gpa.alloc(@TypeOf(slice.*[0]), count);
-        gpa.free(slice.*);
-        slice.* = next;
+// Grow without keeping the contents.
+fn replace(gpa: Allocator, slice: anytype, count: usize) !void {
+    if (slice.len >= count) return;
+    const next = try gpa.alloc(@TypeOf(slice.*[0]), count);
+    gpa.free(slice.*);
+    slice.* = next;
+}
+
+/// Scratch for fills and strokes of any size, which grows with an allocator.
+/// It paints the same pixels as a Workspace that holds the path. A path that
+/// needs no more than an earlier one allocates nothing. Coordinates only have to
+/// be finite, and what lies outside the mask costs little.
+pub const GrowingScratch = struct {
+    /// Strips and edge indices are 32 bits, and winding numbers have a sign.
+    pub const side_max = math.maxInt(i32) / samples;
+    pub const edges_max = 1 << 30;
+
+    /// A path that needs more gets error.PathCapacity before it paints. Change
+    /// them between calls.
+    pub const Limits = struct {
+        /// Flattened edges that reach a row of the mask. Bounds the memory: each
+        /// takes up to 128 bytes, beside 132 bytes for each row of the mask and
+        /// 16 for each column.
+        edges: usize = 1 << 20,
+        /// Bounds the time. Every piece of a curve or a round join, every dash
+        /// and every row of the mask that an edge crosses counts as one.
+        work: usize = 1 << 24,
+    };
+
+    gpa: Allocator,
+    limits: Limits = .{},
+    /// Of the last path, as a measure of its cost.
+    edge_count: usize = 0,
+    /// The rows of the mask that its edges cross, all together.
+    travel: usize = 0,
+
+    // Only fill and stroke use what follows.
+    edges: []WideEdge = &.{},
+    heads: []u32 = &.{},
+    breaks: []u32 = &.{},
+    crossings: []CrossingOf(u32) = &.{},
+    coverage: []Column = &.{},
+    len: usize = 0,
+    /// Edges we forgot because they reach no row of the mask.
+    dropped: usize = 0,
+    work: usize = 0,
+    top: f64 = 0,
+    height: usize = 0,
+    /// The mask and a pixel around it.
+    low: Vec = @splat(0),
+    high: Vec = @splat(0),
+
+    const WideEdge = EdgeOf(u32);
+    /// Edges to here need no clipping: a column still fits an integer, and
+    /// interpolation is off by less than a thousandth of a pixel.
+    const near = 1 << 32;
+    /// Halve a curve outside the reach of a Workspace into pieces this long.
+    const piece_max = 8;
+
+    pub fn init(gpa: Allocator, limits: Limits) GrowingScratch {
+        return .{ .gpa = gpa, .limits = limits };
+    }
+
+    pub fn deinit(self: *GrowingScratch) void {
+        self.gpa.free(self.edges);
+        self.gpa.free(self.heads);
+        self.gpa.free(self.breaks);
+        self.gpa.free(self.crossings);
+        self.gpa.free(self.coverage);
+        self.* = undefined;
+    }
+
+    fn begin(self: *GrowingScratch, mask: Mask) void {
+        self.len = 0;
+        self.dropped = 0;
+        self.work = 0;
+        self.top = @floatFromInt(mask.top);
+        self.height = mask.height;
+        const corner: Vec = .{ @floatFromInt(mask.left), self.top };
+        const size: Vec = .{ @floatFromInt(mask.width), @floatFromInt(mask.height) };
+        self.low = corner - splat(1);
+        self.high = corner + size + splat(1);
+    }
+
+    fn paint(self: *GrowingScratch, rule: Rule, mask: Mask) !void {
+        self.edge_count = self.dropped + self.len;
+        self.travel = 0;
+        if (mask.width == 0 or mask.height == 0) return;
+        try replace(self.gpa, &self.heads, mask.height * samples);
+        try replace(self.gpa, &self.breaks, mask.height);
+        try replace(self.gpa, &self.coverage, mask.width + 1);
+        self.travel = try sampled(self, self.edges[0..self.len], rule, mask);
+    }
+
+    // The last chance to fail, with the edges that the mask shows.
+    fn admit(self: *GrowingScratch, visible: usize, travel: usize) !void {
+        if (visible > @min(self.limits.edges, GrowingScratch.edges_max)) return error.PathCapacity;
+        try self.spend(travel);
+        try replace(self.gpa, &self.crossings, visible);
+    }
+
+    pub fn spend(self: *GrowingScratch, work: usize) !void {
+        if (work > self.limits.work -| self.work) return error.PathCapacity;
+        self.work += work;
+    }
+
+    /// The most edges that a Workspace can hold.
+    pub const exact_max = none;
+
+    /// Whether a Workspace could still hold the path. Until it can't, make the
+    /// very same edges, because even one beside the mask can change how a tie
+    /// is rounded. After that, leave out what the mask doesn't show.
+    pub fn exact(self: *const GrowingScratch) bool {
+        return self.dropped + self.len <= exact_max;
+    }
+
+    pub fn vertex(p: Point) !Vec {
+        if (!(math.isFinite(p.x) and math.isFinite(p.y))) return error.InvalidPath;
+        return .{ p.x, p.y };
+    }
+
+    pub fn append(self: *GrowingScratch, a: Vec, b: Vec) !void {
+        // Not a number and infinity go on to clip too.
+        if (!@reduce(.And, @abs(a) + @abs(b) <= splat(near))) return self.clip(a, b);
+        (try self.addMany(1))[0] = lineOf(WideEdge, a, b);
+    }
+
+    inline fn addMany(self: *GrowingScratch, count: usize) ![]WideEdge {
+        if (count > self.edges.len - self.len) try self.makeRoom(count);
+        defer self.len += count;
+        return self.edges[self.len..][0..count];
+    }
+
+    // Forget the edges above and below the mask, and grow if that leaves less
+    // than half of the storage free, so that we don't come here for each edge.
+    noinline fn makeRoom(self: *GrowingScratch, count: usize) !void {
+        @branchHint(.cold);
+        var kept: usize = 0;
+        for (self.edges[0..self.len]) |edge| {
+            const y: Vec = .{ edge.low[1], edge.high[1] };
+            const range = sampleRange(u32, y, self.top, self.height);
+            if (range[0] == range[1]) continue;
+            self.edges[kept] = edge;
+            kept += 1;
+        }
+        self.dropped += self.len - kept;
+        self.len = kept;
+        const limit = @min(self.limits.edges, GrowingScratch.edges_max);
+        if (kept > limit) return error.PathCapacity;
+        if (kept + count <= self.edges.len / 2) return;
+        const size = @min(@max(256, 2 * self.edges.len), 2 * limit);
+        const next = try self.gpa.alloc(WideEdge, @max(size, 2 * (kept + count)));
+        @memcpy(next[0..kept], self.edges[0..kept]);
+        self.gpa.free(self.edges);
+        self.edges = next;
+    }
+
+    // Cut a line to the rows of the mask, and move what lies beside the mask
+    // to a vertical line there, which leaves every winding number as it was.
+    // Interpolate in f128, as an endpoint can be 1e38 pixels away.
+    noinline fn clip(self: *GrowingScratch, a: Vec, b: Vec) !void {
+        @branchHint(.cold);
+        if (!@reduce(.And, @abs(a) + @abs(b) < splat(math.inf(f64)))) return error.InvalidPath;
+        const whole = line(a, b);
+        const from = @max(whole.low[1], self.low[1]);
+        const to = @min(whole.high[1], self.high[1]);
+        if (!(from < to)) return;
+        const Wide = @Vector(2, f128);
+        const origin: Wide = @as(Vec, whole.low);
+        const delta = @as(Wide, @as(Vec, whole.high)) - origin;
+        const slope = delta[0] / delta[1];
+        const ends = @as(Wide, .{ from, to }) - @as(Wide, @splat(origin[1]));
+        const reached = @as(Wide, @splat(origin[0])) + ends * @as(Wide, @splat(slope));
+        const x: [2]f64 = @as(Vec, @floatCast(
+            @min(@max(reached, splat(self.low[0])), splat(self.high[0])),
+        ));
+        // Stop at both sides on the way down. Next to one the line can be so
+        // flat that the height rounds to an end, so don't get x from it.
+        var stops: [4]Vec = .{ .{ x[0], from }, undefined, undefined, undefined };
+        var count: usize = 1;
+        const left = self.low[0];
+        const right = self.high[0];
+        for ([_]f64{ if (slope > 0) left else right, if (slope > 0) right else left }) |side| {
+            const height = origin[1] + (side - origin[0]) / slope;
+            // Never true for a vertical line.
+            if (!(height > from and height < to)) continue;
+            stops[count] = .{ side, @floatCast(height) };
+            count += 1;
+        }
+        stops[count] = .{ x[1], to };
+        for (stops[0..count], stops[1..][0..count]) |upper, lower| {
+            if (upper[1] < lower[1]) (try self.addMany(1))[0] = if (whole.delta > 0)
+                lineOf(WideEdge, upper, lower)
+            else
+                lineOf(WideEdge, lower, upper);
+        }
+    }
+
+    // Whether to cut a curve into equal steps, as a Workspace does.
+    pub inline fn uniform(
+        self: *GrowingScratch,
+        count: f64,
+        start: Vec,
+        a: Vec,
+        b: Vec,
+        end: Vec,
+    ) bool {
+        const limit = splat(coordinate_max);
+        const reach = @max(@abs(start), @abs(a), @abs(b), @abs(end));
+        return @reduce(.And, reach <= limit) and (count <= piece_max or self.exact());
+    }
+
+    // Only flatten the parts of a curve near the mask.
+    fn halve(self: *GrowingScratch, start: Vec, a: Vec, b: Vec, end: Vec, depth: u8) !void {
+        try self.spend(1);
+        const lo = @min(start, a, b, end);
+        const hi = @max(start, a, b, end);
+        if (hi[1] <= self.low[1] or lo[1] >= self.high[1]) return;
+        // Beside the mask only the winding counts, and the chord has the same.
+        if (hi[0] <= self.low[0] or lo[0] >= self.high[0]) return self.append(start, end);
+        if (cubicSegments(start, a, b, end) <= piece_max) {
+            var storage: [piece_max]Edge = undefined;
+            var pieces: Edges = .initBuffer(&storage);
+            try cubic(&pieces, start, a, b, end);
+            for (pieces.items) |piece| if (piece.delta > 0)
+                try self.append(piece.low, piece.high)
+            else
+                try self.append(piece.high, piece.low);
+            return;
+        }
+        // Rounding could keep a curve far from the origin from getting flat.
+        if (depth == depth_max) return self.append(start, end);
+        const halves = split(start, a, b, end);
+        try self.halve(start, halves[0], halves[1], halves[2], depth + 1);
+        try self.halve(halves[2], halves[3], halves[4], end, depth + 1);
     }
 };
+
+/// How often to halve a curve at most.
+pub const depth_max = 128;
+
+/// Halve a cubic: the controls of the first half, the middle, and those of the second.
+pub fn split(start: Vec, a: Vec, b: Vec, end: Vec) [5]Vec {
+    const half: Vec = @splat(0.5);
+    const first = (start + a) * half;
+    const top = (a + b) * half;
+    const last = (b + end) * half;
+    const left = (first + top) * half;
+    const right = (top + last) * half;
+    return .{ first, left, (left + right) * half, right, last };
+}
 
 /// Scratch for other limits. An edge takes 64 bytes.
 pub fn Workspace(command_limit: usize, edge_limit: usize, side: usize) type {
@@ -158,9 +411,14 @@ pub fn Workspace(command_limit: usize, edge_limit: usize, side: usize) type {
 /// Replace A8 coverage, preserving row padding. Empty paths clear the mask.
 /// Every contour requires move and close. Errors leave the destination intact.
 /// Capacity counts flattened segments including horizontal and closing lines.
-/// Pass a pointer to Scratch or another Workspace.
+/// Pass a pointer to Scratch, another Workspace or a GrowingScratch.
 pub fn fill(scratch: anytype, commands: []const Command, rule: Rule, mask: Mask) !void {
     try check(scratch, commands, mask);
+    if (comptime grows(@TypeOf(scratch))) {
+        scratch.begin(mask);
+        try flatten(scratch, commands);
+        return scratch.paint(rule, mask);
+    }
     var edges: Edges = .initBuffer(&scratch.edges);
     try flatten(&edges, commands);
     scratch.edge_count = edges.items.len;
@@ -173,6 +431,11 @@ pub fn fill(scratch: anytype, commands: []const Command, rule: Rule, mask: Mask)
 /// Otherwise as fill. Capacity counts the segments of the outline.
 pub fn stroke(scratch: anytype, commands: []const Command, pen: Pen, mask: Mask) !void {
     try check(scratch, commands, mask);
+    if (comptime grows(@TypeOf(scratch))) {
+        scratch.begin(mask);
+        try Stroker.outline(scratch, commands, pen);
+        return scratch.paint(.nonzero, mask);
+    }
     var edges: Edges = .initBuffer(&scratch.edges);
     try Stroker.outline(&edges, commands, pen);
     scratch.edge_count = edges.items.len;
@@ -182,7 +445,8 @@ pub fn stroke(scratch: anytype, commands: []const Command, pen: Pen, mask: Mask)
 }
 
 fn check(scratch: anytype, commands: []const Command, mask: Mask) !void {
-    const side = scratch.breaks.len;
+    const growing = comptime grows(@TypeOf(scratch));
+    const side = if (growing) GrowingScratch.side_max else scratch.breaks.len;
     if (mask.width > side or mask.height > side or mask.stride < mask.width)
         return error.InvalidMask;
     if (mask.width != 0 and mask.height != 0) {
@@ -190,23 +454,32 @@ fn check(scratch: anytype, commands: []const Command, mask: Mask) !void {
             mask.height - 1 > (mask.pixels.len - mask.width) / mask.stride)
             return error.InvalidMask;
     }
-    if (commands.len > @TypeOf(scratch.*).command_capacity) return error.PathCapacity;
+    if (!growing and commands.len > @TypeOf(scratch.*).command_capacity) return error.PathCapacity;
+}
+
+/// Whether a pointer is to a GrowingScratch.
+pub fn grows(comptime Pointer: type) bool {
+    return Pointer == *GrowingScratch;
 }
 
 // Returns the pixels in height that the edges cross, all together.
-fn sampled(scratch: anytype, edges: []Edge, rule: Rule, mask: Mask) usize {
+fn sampled(scratch: anytype, edges: anytype, rule: Rule, mask: Mask) Sampled(@TypeOf(scratch)) {
+    const growing = comptime grows(@TypeOf(scratch));
+    const Index = @TypeOf(scratch.heads[0]);
     const top: f64 = @floatFromInt(mask.top);
     // Bucket edges by their first sampled strip. One bit per strip marks
     // where the active set changes, including edges that only end there.
-    @memset(scratch.heads[0 .. mask.height * samples], none);
+    @memset(scratch.heads[0 .. mask.height * samples], math.maxInt(Index));
     @memset(scratch.breaks[0..mask.height], 0);
     var travel: usize = 0;
+    var visible: usize = 0;
     for (edges, 0..) |*edge, index| {
-        const range = sampleRange(.{ edge.low[1], edge.high[1] }, top, mask.height);
+        const range = sampleRange(Index, .{ edge.low[1], edge.high[1] }, top, mask.height);
         const start = range[0];
         const end = range[1];
         if (start == end) continue;
         travel += end - start;
+        if (growing) visible += 1;
         edge.next = scratch.heads[start];
         scratch.heads[start] = @intCast(index);
         edge.end = end;
@@ -216,7 +489,8 @@ fn sampled(scratch: anytype, edges: []Edge, rule: Rule, mask: Mask) usize {
             1,
         ) << @truncate(end);
     }
-    var active: std.ArrayList(Crossing) = .initBuffer(scratch.crossings[0..]);
+    if (growing) try scratch.admit(visible, travel / samples);
+    var active: std.ArrayList(CrossingOf(Index)) = .initBuffer(scratch.crossings[0..]);
     for (0..mask.height) |row| {
         const pixels = mask.pixels[row * mask.stride ..][0..mask.width];
         scanRow(scratch, &active, row, rule, @floatFromInt(mask.left), top, pixels);
@@ -224,22 +498,30 @@ fn sampled(scratch: anytype, edges: []Edge, rule: Rule, mask: Mask) usize {
     return travel / samples;
 }
 
-fn sampleRange(y: Vec, top: f64, height: usize) @Vector(2, u16) {
+// Only growing storage can fail once the edges are there.
+fn Sampled(comptime Pointer: type) type {
+    return if (grows(Pointer)) error{ PathCapacity, OutOfMemory }!usize else usize;
+}
+
+fn sampleRange(comptime Index: type, y: Vec, top: f64, height: usize) @Vector(2, Index) {
     // Round up to a half-strip before translating, then truncate after
     // clipping. An exact midpoint stays in its strip; any value above it
     // rounds to the next strip, even just above a negative midpoint.
     const index = @ceil(y * splat(2 * samples)) * splat(0.5);
     const limit = splat(@floatFromInt(height * samples));
-    return @intFromFloat(@min(limit, @max(splat(0), index - splat(top * samples))));
+    const clipped = @min(limit, @max(splat(0), index - splat(top * samples)));
+    // Baseline x86 only converts to signed integers. GrowingScratch.side_max fits.
+    if (Index == u32) return @intCast(@as(@Vector(2, i32), @intFromFloat(clipped)));
+    return @intFromFloat(clipped);
 }
 
-fn flatten(edges: *Edges, commands: []const Command) !void {
+fn flatten(edges: anytype, commands: []const Command) !void {
     var start: ?Vec = null;
     var current: Vec = undefined;
     for (commands) |command| {
         if (command == .move) {
             if (start != null) return error.InvalidPath;
-            current = try command.move.checked();
+            current = try vertex(edges, command.move);
             start = current;
             continue;
         }
@@ -247,13 +529,13 @@ fn flatten(edges: *Edges, commands: []const Command) !void {
         switch (command) {
             .move => unreachable,
             .line => |to| {
-                const end = try to.checked();
-                edges.appendBounded(line(current, end)) catch return error.PathCapacity;
+                const end = try vertex(edges, to);
+                try append(edges, current, end);
                 current = end;
             },
             .quad => |q| {
-                const control = try q.control.checked();
-                const end = try q.to.checked();
+                const control = try vertex(edges, q.control);
+                const end = try vertex(edges, q.to);
                 // Degree elevation preserves the curve and shares the error bound.
                 const a = current + (control - current) * @as(Vec, @splat(2.0 / 3.0));
                 const b = end + (control - end) * @as(Vec, @splat(2.0 / 3.0));
@@ -261,12 +543,14 @@ fn flatten(edges: *Edges, commands: []const Command) !void {
                 current = end;
             },
             .cubic => |c| {
-                const end = try c.to.checked();
-                try cubic(edges, current, try c.control1.checked(), try c.control2.checked(), end);
+                const end = try vertex(edges, c.to);
+                const a = try vertex(edges, c.control1);
+                const b = try vertex(edges, c.control2);
+                try cubic(edges, current, a, b, end);
                 current = end;
             },
             .close => {
-                edges.appendBounded(line(current, first)) catch return error.PathCapacity;
+                try append(edges, current, first);
                 start = null;
             },
         }
@@ -274,7 +558,20 @@ fn flatten(edges: *Edges, commands: []const Command) !void {
     if (start != null) return error.InvalidPath;
 }
 
+fn vertex(edges: anytype, p: Point) !Vec {
+    return if (comptime grows(@TypeOf(edges))) GrowingScratch.vertex(p) else p.checked();
+}
+
+fn append(edges: anytype, a: Vec, b: Vec) !void {
+    if (comptime grows(@TypeOf(edges))) return edges.append(a, b);
+    edges.appendBounded(line(a, b)) catch return error.PathCapacity;
+}
+
 pub fn line(a: Vec, b: Vec) Edge {
+    return lineOf(Edge, a, b);
+}
+
+fn lineOf(comptime T: type, a: Vec, b: Vec) T {
     return if (a[1] < b[1])
         .{ .low = a, .high = b, .delta = 1 }
     else
@@ -291,15 +588,22 @@ pub fn cubicSegments(start: Vec, a: Vec, b: Vec, end: Vec) f64 {
     return @max(1, @ceil(@sqrt(6 * @reduce(.Max, bend) / (8 * tolerance))));
 }
 
-fn cubic(edges: *Edges, start: Vec, a: Vec, b: Vec, end: Vec) !void {
+fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
+    const growing = comptime grows(@TypeOf(edges));
     const count = cubicSegments(start, a, b, end);
+    if (growing and !edges.uniform(count, start, a, b, end))
+        return edges.halve(start, a, b, end, 0);
     // Reject before converting n.
-    if (count > @as(
+    if (!growing and count > @as(
         f64,
         @floatFromInt(edges.capacity - edges.items.len),
     )) return error.PathCapacity;
+    if (growing) try edges.spend(@intFromFloat(count));
     var previous = start;
-    const segments = edges.addManyAsSliceAssumeCapacity(@intFromFloat(count));
+    const segments = if (growing)
+        try edges.addMany(@intFromFloat(count))
+    else
+        edges.addManyAsSliceAssumeCapacity(@intFromFloat(count));
     const lo = @min(start, a, b, end);
     const hi = @max(start, a, b, end);
     var steps: Vec = .{ 1, count - 1 };
@@ -313,21 +617,23 @@ fn cubic(edges: *Edges, start: Vec, a: Vec, b: Vec, end: Vec) !void {
         const endpoints = start * u * u * u + end * t * t * t;
         const p = endpoints + (u * t) * @as(Vec, @splat(3)) * (a * u + b * t);
         const next = @select(f64, p < lo, lo, @select(f64, p > hi, hi, p));
-        segment.* = line(previous, next);
+        segment.* = lineOf(@TypeOf(segment.*), previous, next);
         previous = next;
     }
-    segments[segments.len - 1] = line(previous, end);
+    segments[segments.len - 1] = lineOf(@TypeOf(segments[0]), previous, end);
 }
 
 fn scanRow(
     scratch: anytype,
-    active: *std.ArrayList(Crossing),
+    active: anytype,
     row: usize,
     rule: Rule,
     left: f64,
     top: f64,
     pixels: []u8,
 ) void {
+    const edges = scratch.edges[0..];
+    const heads = scratch.heads[0..];
     const coverage = scratch.coverage[0 .. pixels.len + 1];
     @memset(coverage, .{});
     var breaks = scratch.breaks[row] & ~@as(u32, 1);
@@ -336,7 +642,7 @@ fn scanRow(
     var sample: usize = 0;
     while (sample < samples) {
         const at = row * samples + sample;
-        var index = scratch.heads[at];
+        var index = heads[at];
         var end: usize = @ctz(breaks);
         while (true) {
             const y: Vec = .{
@@ -352,7 +658,7 @@ fn scanRow(
                 const edge_index = if (i < active.items.len and active.items[i].end != at)
                     active.items[i].index
                 else blk: {
-                    if (index == none) {
+                    if (index == math.maxInt(@TypeOf(index))) {
                         if (i == active.items.len) break;
                         _ = active.swapRemove(i);
                         continue;
@@ -363,11 +669,11 @@ fn scanRow(
                     else
                         &active.items[i];
                     const start = index;
-                    slot.* = newCrossing(scratch, index);
-                    index = scratch.edges[index].next;
+                    slot.* = newCrossing(&edges[index], index);
+                    index = edges[index].next;
                     break :blk start;
                 };
-                const edge = scratch.edges[edge_index];
+                const edge = edges[edge_index];
                 const d = @as(Vec, edge.high) - @as(Vec, edge.low);
                 const t = (y - splat(edge.low[1])) / splat(d[1]);
                 const x = splat(edge.low[0]) + t * splat(d[0]);
@@ -399,22 +705,22 @@ fn splat(value: f64) Vec {
     return @splat(value);
 }
 
-fn newCrossing(scratch: anytype, index: u16) Crossing {
-    const edge = scratch.edges[index];
+fn newCrossing(edge: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
     return .{ .x = undefined, .index = index, .end = edge.end, .delta = edge.delta };
 }
 
-fn ordered(items: []Crossing) bool {
+fn ordered(items: anytype) bool {
+    const Item = @TypeOf(items[0]);
     std.debug.assert(items.len >= 2);
     // Match std's insertion cutoff but keep its full sort out of the hot loop.
     if (items.len > 24) {
-        @call(.never_inline, std.mem.sortUnstable, .{ Crossing, items, {}, Crossing.before });
+        @call(.never_inline, std.mem.sortUnstable, .{ Item, items, {}, Item.before });
     } else {
         // Shift a run once rather than swapping the new edge past each neighbor.
         for (items[1..], 1..) |item, i| {
-            if (!Crossing.before({}, item, items[i - 1])) continue;
+            if (!Item.before({}, item, items[i - 1])) continue;
             var j = i;
-            while (j > 0 and Crossing.before({}, item, items[j - 1])) : (j -= 1) {
+            while (j > 0 and Item.before({}, item, items[j - 1])) : (j -= 1) {
                 items[j] = items[j - 1];
             }
             items[j] = item;
@@ -426,7 +732,7 @@ fn ordered(items: []Crossing) bool {
 
 // Only an even number of crossings can return winding to zero. Skip pairs
 // inside reinforced contours until the span closes.
-fn addSpans(coverage: []Column, origin: f64, crossings: []const Crossing, rule: Rule, n: f64) void {
+fn addSpans(coverage: []Column, origin: f64, crossings: anytype, rule: Rule, n: f64) void {
     const limit = origin + @as(f64, @floatFromInt(coverage.len - 1));
     var winding: i32 = 0;
     var start: usize = 0;
@@ -1410,6 +1716,173 @@ test "exceeding the active limit restarts from row zero" {
         }
         try testing.expectEqual(count == 16, try g.finish(&scratch, &pixels, 1, 2));
         try testing.expectEqualSlices(u8, &.{ if (count == 16) 2 else 0, 255 }, &pixels);
+    }
+}
+
+test "a growing scratch paints the same bytes as a workspace" {
+    const gpa = testing.allocator;
+    const fixed = try gpa.create(Workspace(64, none, 64));
+    defer gpa.destroy(fixed);
+    var growing: GrowingScratch = .init(gpa, .{});
+    defer growing.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x5C4A);
+    const random = prng.random();
+    for (0..100) |i| {
+        // Alternate multiples of 1/64, which make ties, with points far outside.
+        const spread: i32 = if (i % 2 == 0) 40 * 64 else 40 * 640;
+        var path: [64]Command = undefined;
+        for (&path, 0..) |*command, j| {
+            var p: [3]Point = undefined;
+            for (&p) |*q| q.* = .{
+                .x = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -spread, spread))) / 64,
+                .y = @as(f32, @floatFromInt(random.intRangeAtMost(i32, -spread, spread))) / 64,
+            };
+            command.* = switch (j % 8) {
+                0 => .{ .move = p[0] },
+                7 => .close,
+                2 => .{ .quad = .{ .control = p[0], .to = p[1] } },
+                4 => .{ .cubic = .{ .control1 = p[0], .control2 = p[1], .to = p[2] } },
+                else => .{ .line = p[0] },
+            };
+        }
+        const commands = path[0 .. 8 * random.intRangeAtMost(usize, 1, 8)];
+        const pen: Pen = .{
+            .matrix = .{ 3 * random.float(f64), 1, 0, 2 },
+            .cap = random.enumValue(Cap),
+            .join = random.enumValue(Join),
+            .dashes = if (i % 3 == 0) &.{} else &.{ 40, 25, 0, 12, 10, 70, 13, 30, 8 },
+            .dash_offset = 200 * random.float(f64),
+        };
+        var pixels: [2][64 * 33]u8 = undefined;
+        inline for (.{ fixed, &growing }, &pixels) |scratch, *out| {
+            const mask: Mask = .{
+                .pixels = out,
+                .width = 33,
+                .height = 64,
+                .stride = 33,
+                .left = -20,
+                .top = -20,
+            };
+            if (i % 5 < 2)
+                try fill(scratch, commands, if (i % 5 == 0) .nonzero else .even_odd, mask)
+            else
+                try stroke(scratch, commands, pen, mask);
+        }
+        try testing.expectEqualSlices(u8, &pixels[0], &pixels[1]);
+    }
+}
+
+test "a growing scratch takes more edges and a larger mask than 16 bits count" {
+    const gpa = testing.allocator;
+    const width = 40;
+    const height = 3000;
+    // A square of half a pixel in every other column of every row.
+    var path: std.ArrayList(Command) = .empty;
+    defer path.deinit(gpa);
+    for (0..height) |row| for (0..width / 2) |col| {
+        const x: f32 = @floatFromInt(2 * col);
+        const y: f32 = @floatFromInt(row);
+        try path.appendSlice(gpa, &.{
+            .{ .move = point(x, y) },
+            .{ .line = point(x + 0.5, y) },
+            .{ .line = point(x + 0.5, y + 1) },
+            .{ .line = point(x, y + 1) },
+            .close,
+        });
+    };
+    const pixels = try gpa.alloc(u8, width * height);
+    defer gpa.free(pixels);
+    const mask: Mask = .{ .pixels = pixels, .width = width, .height = height, .stride = width };
+    var scratch: GrowingScratch = .init(gpa, .{});
+    defer scratch.deinit();
+    try fill(&scratch, path.items, .nonzero, mask);
+    try testing.expectEqual(4 * width / 2 * height, scratch.edge_count);
+    for (pixels, 0..) |pixel, i|
+        try testing.expectEqual(@as(u8, if (i % 2 == 0) 128 else 0), pixel);
+
+    // The storage is there now, and a limit still applies to it.
+    var none_left = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    scratch.gpa = none_left.allocator();
+    try fill(&scratch, path.items, .nonzero, mask);
+    scratch.gpa = gpa;
+    @memset(pixels, 7);
+    // Half of the edges are horizontal and reach no row.
+    for ([_]GrowingScratch.Limits{
+        .{ .edges = width * height - 1 },
+        .{ .work = width * height - 1 },
+    }) |limits| {
+        scratch.limits = limits;
+        try testing.expectError(error.PathCapacity, fill(&scratch, path.items, .nonzero, mask));
+    }
+    try testing.expect(std.mem.allEqual(u8, pixels, 7));
+    scratch.limits = .{ .edges = width * height, .work = width * height };
+    try fill(&scratch, path.items, .nonzero, mask);
+}
+
+test "a failed allocation leaves the mask and a growing scratch intact" {
+    var pixels: [4]u8 = undefined;
+    const mask: Mask = .{ .pixels = &pixels, .width = 2, .height = 2, .stride = 2 };
+    const path = [_]Command{
+        .{ .move = point(0, 0) }, .{ .line = point(2, 0) }, .{ .line = point(2, 2) },
+        .{ .line = point(0, 2) }, .close,
+    };
+    for (0..5) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{
+            .fail_index = fail_index,
+        });
+        var scratch: GrowingScratch = .init(failing.allocator(), .{});
+        defer scratch.deinit();
+        pixels = @splat(7);
+        try testing.expectError(error.OutOfMemory, fill(&scratch, &path, .nonzero, mask));
+        try testing.expectEqual(@as([4]u8, @splat(7)), pixels);
+        failing.fail_index = math.maxInt(usize);
+        try fill(&scratch, &path, .nonzero, mask);
+        try testing.expectEqual(@as([4]u8, @splat(255)), pixels);
+    }
+}
+
+test "a growing scratch clips fills that reach any distance" {
+    var scratch: GrowingScratch = .init(testing.allocator, .{});
+    defer scratch.deinit();
+    var pixels: [64]u8 = undefined;
+    const mask: Mask = .{ .pixels = &pixels, .width = 8, .height = 8, .stride = 8 };
+    for ([_]f32{ 1e7, 1e10, 1e20, 1e30 }) |far| {
+        // Below y = x, and to the right of the y axis.
+        try fill(&scratch, &.{
+            .{ .move = point(-far, -far) }, .{ .line = point(far, far) },
+            .{ .line = point(0, far) },     .{ .line = point(0, -far) },
+            .close,
+        }, .even_odd, mask);
+        for (pixels, 0..) |pixel, i| {
+            const x = i % 8;
+            const y = i / 8;
+            const want: u8 = if (x < y) 255 else if (x == y) 128 else 0;
+            try testing.expectEqual(want, pixel);
+        }
+        // Flat enough to enter at the height where it ends.
+        try fill(&scratch, &.{
+            .{ .move = point(4, 4) }, .{ .line = point(far, 0) }, .{ .line = point(far, far) },
+            .close,
+        }, .nonzero, mask);
+        for (pixels, 0..) |pixel, i| {
+            const x = i % 8;
+            const y = i / 8;
+            const want: u8 = if (y < 4 or x < y) 0 else if (x == y) 128 else 255;
+            try testing.expectEqual(want, pixel);
+        }
+    }
+    // A parabola with its tip at (0, 4), which is flat in the mask.
+    const far = 1 << 21;
+    try fill(&scratch, &.{
+        .{ .move = point(-far, far + 4) },
+        .{ .quad = .{ .control = point(0, 4 - far), .to = point(far, far + 4) } },
+        .close,
+    }, .nonzero, mask);
+    for (pixels, 0..) |pixel, i| try testing.expectEqual(@as(u8, if (i < 32) 0 else 255), pixel);
+    try testing.expect(scratch.edge_count < 1000);
+    for ([_]f32{ math.nan(f32), math.inf(f32) }) |bad| {
+        const path = [_]Command{ .{ .move = point(0, 0) }, .{ .line = point(1, bad) }, .close };
+        try testing.expectError(error.InvalidPath, fill(&scratch, &path, .nonzero, mask));
     }
 }
 

@@ -1,4 +1,4 @@
-"""python3 test/oracle.py [--samples 32 | --glyph]
+"""python3 test/oracle.py [--samples 32 [--growing] | --glyph]
 
 Compare every pixel with both exact area and horizontal midpoint sampling.
 Exit nonzero for deviations from the chosen contract (default: exact area).
@@ -155,7 +155,7 @@ def build(root, library):
     return paint
 
 
-def check(paint, samples, glyph):
+def check(paint, samples, glyph, growing):
     labels = ('glyph',) if glyph else RULES
     counts = Counter()
     worst = {}
@@ -168,7 +168,7 @@ def check(paint, samples, glyph):
             data = (Vertex * len(vertices))(*vertices)
             for rule, label in enumerate(labels):
                 pixels = (c.c_uint8 * (SIDE * SIDE))(*([165] * (SIDE * SIDE)))
-                if not paint(data, len(data), 2 if glyph else rule, pixels, SIDE, left, top):
+                if not paint(data, len(data), 2 if glyph else rule + 4 * growing, pixels, SIDE, left, top):
                     raise ValueError((name, label, left, top, paths))
                 if name == 'overlap' and left == 0:
                     print(f'overlap {label}: got={pixels[0]} exact={nearest(exact[rule][0])} '
@@ -207,10 +207,11 @@ if __name__ == '__main__':
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--samples', type=int, default=0)
     mode.add_argument('--glyph', action='store_true', help='require analytic nonzero glyph coverage')
+    parser.add_argument('--growing', action='store_true', help='fill with a GrowingScratch')
     args = parser.parse_args()
     if args.samples < 0:
         parser.error('negative sample count')
     controls()
     with tempfile.TemporaryDirectory() as directory:
         paint = build(Path(__file__).parent.parent / 'src/root.zig', Path(directory) / 'oracle.so')
-        raise SystemExit(check(paint, args.samples, args.glyph))
+        raise SystemExit(check(paint, args.samples, args.glyph, args.growing))

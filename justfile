@@ -14,6 +14,7 @@ test:
 [group("test")]
 oracle:
     python3 test/oracle.py --samples 32
+    python3 test/oracle.py --samples 32 --growing
     python3 test/oracle.py --glyph
 
 [doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
