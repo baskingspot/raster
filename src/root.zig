@@ -651,8 +651,6 @@ fn scanRow(
     top: f64,
     pixels: []u8,
 ) void {
-    const edges = scratch.edges[0..];
-    const heads = scratch.heads[0..];
     const coverage = scratch.coverage[0 .. pixels.len + 1];
     @memset(coverage, .{});
     var breaks = scratch.breaks[row] & ~@as(u32, 1);
@@ -661,7 +659,7 @@ fn scanRow(
     var sample: usize = 0;
     while (sample < samples) {
         const at = row * samples + sample;
-        var index = heads[at];
+        var index = scratch.heads[at];
         var end: usize = @ctz(breaks);
         while (true) {
             const y: Vec = .{
@@ -688,11 +686,11 @@ fn scanRow(
                     else
                         &active.items[i];
                     const start = index;
-                    slot.* = newCrossing(&edges[index], index);
-                    index = edges[index].next;
+                    slot.* = newCrossing(scratch, index);
+                    index = scratch.edges[index].next;
                     break :blk start;
                 };
-                const edge = edges[edge_index];
+                const edge = scratch.edges[edge_index];
                 const d = @as(Vec, edge.high) - @as(Vec, edge.low);
                 const t = (y - splat(edge.low[1])) / splat(d[1]);
                 const x = splat(edge.low[0]) + t * splat(d[0]);
@@ -724,7 +722,8 @@ fn splat(value: f64) Vec {
     return @splat(value);
 }
 
-fn newCrossing(edge: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
+fn newCrossing(scratch: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
+    const edge = scratch.edges[index];
     return .{ .x = undefined, .index = index, .end = edge.end, .delta = edge.delta };
 }
 
