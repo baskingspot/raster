@@ -110,8 +110,8 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
         .turn_min = @max(0.5, 1 - 4 * raster.tolerance / radius),
         .dash = dash,
         .start_inked = dash.inked,
-        // Rounding to f32 moves a point by 1/4096 pixel at most, up to 8192.
-        .slack = 1.0 / 1024.0 / radius,
+        // Rounding to f32 moves a point by 2^-24 of it. Each side before adds to that.
+        .slack = 1.0 / @as(f64, 1 << 20) / radius,
         .cull = if (comptime raster.grows(@TypeOf(edges)))
             .{ .period = period, .radius = radius },
     };
@@ -187,7 +187,8 @@ fn Stroker(comptime Edges: type) type {
         /// Where the contour is in the pattern. Always inked without one.
         dash: Dash = .{},
         start_inked: bool = true,
-        /// How far from a corner a dash can end and still end at it.
+        /// How far from a corner a dash can end and still end at it, as a part
+        /// of the corner's coordinates.
         slack: f64,
         /// To leave out what the mask doesn't show.
         cull: if (growing) Cull else void,
@@ -224,7 +225,7 @@ fn Stroker(comptime Edges: type) type {
             while (self.dash.left != math.inf(f64)) {
                 const step = apply(self.inverse, to - self.current);
                 const length = math.hypot(step[0], step[1]);
-                const slack = if (corner) self.slack else 0;
+                const slack = if (corner) self.slack * @reduce(.Max, @abs(to)) else 0;
                 if (length <= self.dash.left + slack) {
                     self.dash.left -= length;
                     if (self.dash.left <= slack) self.dash.left = 0;
@@ -779,7 +780,7 @@ test "a dash that ends at a corner has a cap there and no join" {
     var pixels: [64]u8 = undefined;
     const mask: raster.Mask = .{ .pixels = &pixels, .width = 8, .height = 8, .stride = 8 };
     // The dash or gap that ends at (6, 2) can miss it by a rounded coordinate.
-    for ([_]f32{ 0, 1e-5, -1e-5 }) |e| {
+    for ([_]f32{ 0, 1e-6, -1e-6 }) |e| {
         const square = [_]Command{
             .{ .move = point(2, 2) }, .{ .line = point(6 + e, 2) }, .{ .line = point(6 + e, 6) },
             .{ .line = point(2, 6) }, .close,
@@ -809,11 +810,13 @@ test "a dash that ends at a corner has a cap there and no join" {
             try expectPixel(0, &pixels, 6, 3);
         }
     }
-    // One that turns the corner still joins.
-    try raster.stroke(&scratch, &.{
-        .{ .move = point(2, 2) }, .{ .line = point(6, 2) }, .{ .line = point(6, 6) },
-    }, .{ .matrix = .{ 1, 0, 0, 1 }, .dashes = &.{5} }, mask);
-    try expectPixel(255, &pixels, 6, 1);
+    // One that turns the corner still joins, even from right before it.
+    for ([_][2]f64{ .{ 5, 0 }, .{ 4.001, 0 }, .{ 3.999, 3.999 } }) |dash| {
+        try raster.stroke(&scratch, &.{
+            .{ .move = point(2, 2) }, .{ .line = point(6, 2) }, .{ .line = point(6, 6) },
+        }, .{ .matrix = .{ 1, 0, 0, 1 }, .dashes = dash[0..1], .dash_offset = dash[1] }, mask);
+        try expectPixel(255, &pixels, 6, 1);
+    }
 }
 
 test "a handle too short to see does not turn the end of a curve" {

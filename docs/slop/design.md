@@ -21,8 +21,9 @@ before the pen's transform, as the standard asks, along the same short pieces
 that the stroke uses, so a long curve can put a dash a small part of a pixel
 too far along. A dash that reaches the end of a closed path joins the first one
 instead of ending in a cap. At any other corner a dash that ends there gets a cap
-and no join, as in Skia. Points are rounded to f32, so count an end within 1/1024
-pixel of the corner as at it. Take up to eight lengths and refuse more.
+and no join, as in Skia. Points are rounded to f32, so count an end within
+2⁻²⁰ of the corner's coordinates as at it. More would take the join from dashes
+that do turn the corner. Take up to eight lengths and refuse more.
 
 A `GrowingScratch` takes any number of lengths.
 
