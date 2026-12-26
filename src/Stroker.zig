@@ -16,7 +16,14 @@ const Point = raster.Point;
 const Vec = @Vector(2, f64);
 
 pub const Cap = enum { butt, round, square };
-pub const Join = enum { miter, round, bevel };
+pub const Join = enum {
+    /// A bevel where the miter would exceed the limit.
+    miter,
+    /// Cut the miter off at the limit instead.
+    miter_clip,
+    round,
+    bevel,
+};
 
 /// The matrix maps the unit circle to the nib, half the line's width in each
 /// direction, in pixels: x' = m[0] x + m[2] y and y' = m[1] x + m[3] y.
@@ -34,7 +41,12 @@ pub const Pen = struct {
     /// How far ink can lie from the hull of the path, in pixels.
     pub fn reach(pen: Pen) f64 {
         const corner: f64 = if (pen.cap == .square) @sqrt(2.0) else 1;
-        return pen.radius() * @max(corner, if (pen.join == .miter) pen.miter_limit else 1);
+        return pen.radius() * @max(corner, switch (pen.join) {
+            .miter => pen.miter_limit,
+            // The corners of the cut lie beside the miter.
+            .miter_clip => math.hypot(1, pen.miter_limit),
+            .round, .bevel => 1,
+        });
     }
 
     // The longer half axis of the nib.
@@ -437,13 +449,23 @@ fn Stroker(comptime Edges: type) type {
             try self.edge(self.at(p, -b), p);
             try self.edge(p, self.at(p, -a));
             const cosine = dot(before, after);
+            const limit = self.pen.miter_limit;
             switch (kind) {
                 .round => return self.arc(p, a, b, math.acos(math.clamp(cosine, -1, 1))),
                 // The ratio of the miter's length to the width is 1 / cos(θ / 2).
-                .miter => if ((1 + cosine) * self.pen.miter_limit * self.pen.miter_limit >= 2) {
+                .miter, .miter_clip => if ((1 + cosine) * limit * limit >= 2) {
                     const tip = self.at(p, (a + b) / splat(1 + cosine));
                     try self.edge(self.at(p, a), tip);
                     return self.edge(tip, self.at(p, b));
+                } else if (kind == .miter_clip) {
+                    // Follow both sides until they are the limit away along the bisector.
+                    const half = @sqrt(@max(0, 1 + cosine) / 2);
+                    const length = splat((limit - half) / @sqrt((1 - cosine) / 2));
+                    const first = self.at(p, a - normal(a) * length);
+                    const last = self.at(p, b + normal(b) * length);
+                    try self.edge(self.at(p, a), first);
+                    try self.edge(first, last);
+                    return self.edge(last, self.at(p, b));
                 },
                 .bevel => {},
             }
@@ -615,6 +637,38 @@ test "caps and joins cover their part of a corner pixel" {
                 try expectPixel(0, &pixels, xy[0], xy[1]);
         }
     }
+}
+
+test "miter_clip cuts a miter at the limit" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [64]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 8, .height = 8, .stride = 8 };
+    // Right and left into (4, 4), where the miter reaches √2 along the diagonal.
+    for ([_]f32{ 0, 8 }) |y| {
+        const path = [_]Command{
+            .{ .move = point(0, 4) }, .{ .line = point(4, 4) }, .{ .line = point(4, y) },
+        };
+        const outside: usize = if (y == 0) 4 else 3;
+        // The cut leaves out a triangle with a height of √2 - limit, twice as wide.
+        for ([_]f64{ 1.42, 1.41, 1.2, 1 }) |limit| {
+            const pen: Pen = .{
+                .matrix = .{ 1, 0, 0, 1 },
+                .join = .miter_clip,
+                .miter_limit = limit,
+            };
+            try raster.stroke(&scratch, &path, pen, mask);
+            const height = @max(0, @sqrt(2.0) - limit);
+            const area = 255 * (1 - height * height);
+            try expectPixel(@intFromFloat(@round(area)), &pixels, 4, outside);
+        }
+    }
+    // Back the way it came, the miter has no tip, and the cut lies across the path.
+    const pen: Pen = .{ .matrix = .{ 1, 0, 0, 1 }, .join = .miter_clip, .miter_limit = 2.5 };
+    try raster.stroke(&scratch, &.{
+        .{ .move = point(1, 4) }, .{ .line = point(4, 4) }, .{ .line = point(1, 4) },
+    }, pen, mask);
+    for ("\x00\xff\xff\xff\xff\xff\x80\x00", 0..) |ink, x| try expectPixel(ink, &pixels, x, 3);
+    try testing.expectApproxEqAbs(@sqrt(7.25), pen.reach(), 1e-12);
 }
 
 test "a closed contour joins its ends, an open one through the same points does not" {

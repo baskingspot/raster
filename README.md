@@ -2,7 +2,7 @@
 
 A path rasterizer in Zig: fills and strokes to 8-bit coverage masks, with no C.
 
-It paints the glyphs, icons and canvas paths of [Framezero](https://tangled.org/rockorager.dev/framezero). Paths hold lines, quadratic and cubic curves. Fills are nonzero or even-odd. Strokes have caps, joins, a miter limit and dashes. `fill` and `stroke` take their storage from the caller and allocate only if it is a `GrowingScratch`, and an error leaves the mask as it was.
+It paints the glyphs, icons and canvas paths of [Framezero](https://tangled.org/rockorager.dev/framezero). Paths hold lines, quadratic and cubic curves. Fills are nonzero or even-odd. Strokes have caps, joins, a miter limit that bevels or clips, and dashes. `fill` and `stroke` take their storage from the caller and allocate only if it is a `GrowingScratch`, and an error leaves the mask as it was.
 
 ```zig
 const raster = @import("raster");

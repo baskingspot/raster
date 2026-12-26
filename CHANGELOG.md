@@ -9,6 +9,7 @@ All notable changes to raster are recorded here. The format follows
 
 - `fill`, `stroke` and `Glyph`, moved from Framezero.
 - `GrowingScratch`, storage for `fill` and `stroke` that grows with an allocator. It takes any mask, path, dash pattern and finite coordinate, within `GrowingScratch.Limits`.
+- `Join.miter_clip`, which cuts a miter off at the limit. Add a case where you `switch` over `Join`.
 
 ### Changed
 
