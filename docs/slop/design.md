@@ -66,6 +66,20 @@ bounds the memory. `work` counts steps along curves, joins and dashes, and then
 the rows that edges cross, before the first pixel is written. The same path gives
 the same error no matter how far the storage has grown.
 
+## Rows
+
+Mark each column where the coverage of a row changes, and visit only those. The
+pixels between two of them have one level, so a run of them costs a `memset`. A
+wide shape then takes as long as its outline, not as its box.
+
+A renderer that blends a shape needs its coverage once, row by row. `fillRows`
+hands out the row it has just made, so the renderer neither holds a mask as large
+as the shape nor looks for the parts that are not empty. All errors come before
+the first row, as `fill` fails before it writes.
+
+`@floor` calls a function on x86-64 without SSE4.1, which most programs are built
+for. That took an eighth of the time, so round there by adding a large number.
+
 ## Glyphs
 
 Share bounded edge storage with SVG, but integrate glyph coverage between

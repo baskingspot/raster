@@ -224,7 +224,7 @@ fn Stroker(comptime Edges: type) type {
         inline fn advance(self: *Self, next: Vec, to: Vec, corner: bool) !void {
             while (self.dash.left != math.inf(f64)) {
                 const step = apply(self.inverse, to - self.current);
-                const length = math.hypot(step[0], step[1]);
+                const length = lengthOf(step);
                 const miss = @abs(length - self.dash.left);
                 if (corner and miss <= self.slack * @reduce(.Max, @abs(to))) {
                     self.dash.left = 0;
@@ -560,7 +560,7 @@ fn Stroker(comptime Edges: type) type {
 
         fn along(self: *const Self, delta: Vec) ?Vec {
             const v = apply(self.inverse, delta);
-            const length = math.hypot(v[0], v[1]);
+            const length = lengthOf(v);
             return if (math.isNormal(length)) v / splat(length) else null;
         }
     };
@@ -589,7 +589,7 @@ fn hookedLine(start: Vec, a: Vec, b: Vec, end: Vec) bool {
 // Turn from one direction toward another.
 fn between(before: Vec, next: Vec, part: Vec) Vec {
     const turned = before + (next - before) * part;
-    return turned / splat(math.hypot(turned[0], turned[1]));
+    return turned / splat(lengthOf(turned));
 }
 
 fn apply(m: [4]f64, v: Vec) Vec {
@@ -606,6 +606,13 @@ fn normal(v: Vec) Vec {
 
 fn cross(a: Vec, b: Vec) f64 {
     return a[0] * b[1] - a[1] * b[0];
+}
+
+fn lengthOf(v: Vec) f64 {
+    const square = dot(v, v);
+    // hypot also takes lengths whose square is no number, but much longer.
+    const is_safe = square > 1e-280 and square < 1e280;
+    return if (is_safe) @sqrt(square) else math.hypot(v[0], v[1]);
 }
 
 fn dot(a: Vec, b: Vec) f64 {

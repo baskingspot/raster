@@ -72,6 +72,83 @@ fn EdgeOf(comptime Index: type) type {
 }
 pub const Edges = std.ArrayList(Edge);
 const Column = struct { full: i64 = 0, part: i64 = 0 };
+
+/// Where the coverage of one row changes. Clear between rows.
+const Changes = struct {
+    /// One more than the pixels, for what changes behind them.
+    columns: []Column,
+    /// A bit for each column that is not clear.
+    touched: []Word,
+
+    const Word = u64;
+
+    fn words(columns: usize) usize {
+        return (columns + @bitSizeOf(Word) - 1) / @bitSizeOf(Word);
+    }
+
+    fn of(scratch: anytype, width: usize) Changes {
+        return .{
+            .columns = scratch.coverage[0 .. width + 1],
+            .touched = scratch.touched[0..words(width + 1)],
+        };
+    }
+
+    fn clear(self: Changes) void {
+        @memset(self.columns, .{});
+        @memset(self.touched, 0);
+    }
+
+    inline fn at(self: Changes, column: usize) *Column {
+        self.touched[column / @bitSizeOf(Word)] |= @as(Word, 1) << @truncate(column);
+        return &self.columns[column];
+    }
+
+    /// Add the changes up to levels, and clear them. Return the pixels from the
+    /// first to the last that is not zero, at most. All others stay as they were.
+    fn take(self: Changes, pixels: []u8) Span {
+        var span: Span = .{ .start = pixels.len, .end = 0 };
+        var area: i64 = 0;
+        // Pixels before this one are done.
+        var x: usize = 0;
+        for (self.touched, 0..) |*word, i| {
+            var left = word.*;
+            word.* = 0;
+            while (left != 0) : (left &= left - 1) {
+                const column = i * @bitSizeOf(Word) + @ctz(left);
+                const change = self.columns[column];
+                self.columns[column] = .{};
+                if (column == pixels.len) break;
+                if (span.start > column) span.start = column else repeat(pixels[x..column], area);
+                area += change.full;
+                pixels[column] = levelOf(area - change.part);
+                x = column + 1;
+            }
+        }
+        span.end = x;
+        if (span.start < x and area != 0) {
+            repeat(pixels[x..], area);
+            span.end = pixels.len;
+        }
+        return span;
+    }
+
+    inline fn repeat(pixels: []u8, area: i64) void {
+        if (pixels.len == 0) return;
+        const level = levelOf(area);
+        // Most gaps are short, and a call takes longer than they do.
+        if (pixels.len > 16) return @memset(pixels, level);
+        for (pixels) |*pixel| {
+            pixel.* = level;
+            std.mem.doNotOptimizeAway({});
+        }
+    }
+
+    inline fn levelOf(area: i64) u8 {
+        return @intCast(@divFloor(area * 255 + samples * area_unit / 2, samples * area_unit));
+    }
+};
+
+const Span = struct { start: usize, end: usize };
 const none = math.maxInt(u16);
 const Crossing = CrossingOf(u16);
 fn CrossingOf(comptime Index: type) type {
@@ -105,6 +182,7 @@ pub const GlyphScratch = struct {
     breaks: []u32 = &.{},
     crossings: []Crossing = &.{},
     coverage: []Column = &.{},
+    touched: []u64 = &.{},
 
     comptime {
         std.debug.assert(GlyphScratch.edges_max * samples * area_unit <= math.maxInt(i64));
@@ -116,6 +194,7 @@ pub const GlyphScratch = struct {
         gpa.free(self.breaks);
         gpa.free(self.crossings);
         gpa.free(self.coverage);
+        gpa.free(self.touched);
         self.* = undefined;
     }
 
@@ -134,6 +213,7 @@ pub const GlyphScratch = struct {
         try replace(gpa, &self.heads, height * samples);
         try replace(gpa, &self.breaks, height);
         try replace(gpa, &self.coverage, width + 1);
+        try replace(gpa, &self.touched, Changes.words(width + 1));
     }
 };
 
@@ -175,12 +255,15 @@ pub const GrowingScratch = struct {
 
     // Only fill and stroke use what follows.
     edges: []WideEdge = &.{},
-    /// Holds the next four.
+    /// Holds the next six.
     block: []align(@alignOf(CrossingOf(u32))) u8 = &.{},
     heads: []u32 = &.{},
     breaks: []u32 = &.{},
     coverage: []Column = &.{},
     crossings: []CrossingOf(u32) = &.{},
+    touched: []u64 = &.{},
+    /// The row that Rows returns.
+    levels: []u8 = &.{},
     len: usize = 0,
     /// Edges we forgot because they reach no row of the mask.
     dropped: usize = 0,
@@ -228,27 +311,45 @@ pub const GrowingScratch = struct {
         self.travel = try sampled(self, self.edges[0..self.len], rule, mask);
     }
 
+    fn rows(self: *GrowingScratch, rule: Rule, box: Box) !Rows {
+        self.edge_count = self.dropped + self.len;
+        self.travel = 0;
+        var result: Rows = .{ .scratch = self, .box = box, .rule = rule };
+        if (box.width == 0 or box.height == 0) {
+            result.box.height = 0;
+            return result;
+        }
+        try self.reserve(box.width, box.height);
+        self.travel = try distribute(self, self.edges[0..self.len], box);
+        result.active = .initBuffer(self.crossings);
+        return result;
+    }
+
     // Put all but the edges in one block. An allocator can place separate
     // arrays at the same offset in their pages, where the processor takes a
     // write to one for a write to the other and waits.
     fn reserve(self: *GrowingScratch, width: usize, height: usize) !void {
         if (self.breaks.len >= height and self.coverage.len > width and
             self.crossings.len >= self.len) return;
-        const rows = @max(self.breaks.len, height);
+        const strip_rows = @max(self.breaks.len, height);
         const columns = @max(self.coverage.len, width + 1);
         const active = @max(self.crossings.len, self.edges.len);
         const Item = @TypeOf(self.crossings[0]);
-        const strips = std.mem.alignForward(usize, rows * (samples + 1), 2) * @sizeOf(u32);
+        const strips = std.mem.alignForward(usize, strip_rows * (samples + 1), 2) * @sizeOf(u32);
         const pixels = columns * @sizeOf(Column);
-        const size = strips + pixels + active * @sizeOf(Item);
+        const sorted = active * @sizeOf(Item);
+        const words = Changes.words(columns) * @sizeOf(Changes.Word);
+        const size = strips + pixels + sorted + words + columns;
         const block = try self.gpa.alignedAlloc(u8, .of(Item), size);
         self.gpa.free(self.block);
         self.block = block;
-        const words: []u32 = @ptrCast(block[0..strips]);
-        self.heads = words[0 .. rows * samples];
-        self.breaks = words[rows * samples ..][0..rows];
+        const indices: []u32 = @ptrCast(block[0..strips]);
+        self.heads = indices[0 .. strip_rows * samples];
+        self.breaks = indices[strip_rows * samples ..][0..strip_rows];
         self.coverage = @ptrCast(@alignCast(block[strips..][0..pixels]));
-        self.crossings = @ptrCast(@alignCast(block[strips + pixels ..]));
+        self.crossings = @ptrCast(@alignCast(block[strips + pixels ..][0..sorted]));
+        self.touched = @ptrCast(@alignCast(block[strips + pixels + sorted ..][0..words]));
+        self.levels = block[size - columns ..];
     }
 
     // The last chance to fail, with the edges that the mask shows.
@@ -424,6 +525,7 @@ pub fn Workspace(command_limit: usize, edge_limit: usize, side: usize) type {
         breaks: [side]u32,
         crossings: [edge_limit]Crossing,
         coverage: [side + 1]Column,
+        touched: [Changes.words(side + 1)]u64,
     };
 }
 
@@ -463,6 +565,92 @@ pub fn stroke(scratch: anytype, commands: []const Command, pen: Pen, mask: Mask)
     scratch.travel = sampled(scratch, edges.items, .nonzero, mask);
 }
 
+/// The pixels that Rows covers, which are the clip as those of a Mask are.
+pub const Box = struct {
+    width: usize,
+    height: usize,
+    left: i32 = 0,
+    top: i32 = 0,
+
+    fn mask(box: Box) Mask {
+        return .{
+            .pixels = &.{},
+            .width = box.width,
+            .height = box.height,
+            .stride = box.width,
+            .left = box.left,
+            .top = box.top,
+        };
+    }
+};
+
+/// The same coverage as fill, one row at a time, so that nobody has to hold or
+/// search a whole mask. All errors come from here. Use the rows before the next
+/// call with the same scratch.
+pub fn fillRows(
+    scratch: *GrowingScratch,
+    commands: []const Command,
+    rule: Rule,
+    box: Box,
+) !Rows {
+    try fits(box);
+    scratch.begin(box.mask());
+    try flatten(scratch, commands);
+    return scratch.rows(rule, box);
+}
+
+/// The same coverage as stroke, one row at a time, as fillRows.
+pub fn strokeRows(scratch: *GrowingScratch, commands: []const Command, pen: Pen, box: Box) !Rows {
+    try fits(box);
+    scratch.begin(box.mask());
+    try Stroker.outline(scratch, commands, pen);
+    return scratch.rows(.nonzero, box);
+}
+
+fn fits(box: Box) !void {
+    const side = GrowingScratch.side_max;
+    if (box.width > side or box.height > side) return error.InvalidMask;
+}
+
+/// Finds the rows that a path covers, from the top.
+pub const Rows = struct {
+    scratch: *GrowingScratch,
+    box: Box,
+    rule: Rule,
+    active: std.ArrayList(CrossingOf(u32)) = .empty,
+    y: usize = 0,
+
+    pub const Row = struct {
+        /// Of the first level, from the top left of the box.
+        x: usize,
+        y: usize,
+        /// Of the pixels from there. Those beside them are not covered. The
+        /// caller may change them. Valid until the next row.
+        levels: []u8,
+    };
+
+    /// Skips rows without coverage.
+    pub fn next(self: *Rows) ?Row {
+        const levels = self.scratch.levels;
+        while (self.y < self.box.height) {
+            const y = self.y;
+            self.y += 1;
+            const span = scanRow(
+                self.scratch,
+                &self.active,
+                y,
+                self.rule,
+                @floatFromInt(self.box.left),
+                @floatFromInt(self.box.top),
+                levels[0..self.box.width],
+            );
+            if (span.start < span.end)
+                return .{ .x = span.start, .y = y, .levels = levels[span.start..span.end] };
+        }
+        return null;
+    }
+};
+
 fn check(scratch: anytype, commands: []const Command, mask: Mask) !void {
     const growing = comptime grows(@TypeOf(scratch));
     const side = if (growing) GrowingScratch.side_max else scratch.breaks.len;
@@ -483,17 +671,44 @@ pub fn grows(comptime Pointer: type) bool {
 
 // Returns the pixels in height that the edges cross, all together.
 fn sampled(scratch: anytype, edges: anytype, rule: Rule, mask: Mask) Sampled(@TypeOf(scratch)) {
+    const Index = @TypeOf(scratch.heads[0]);
+    const box: Box = .{
+        .width = mask.width,
+        .height = mask.height,
+        .left = mask.left,
+        .top = mask.top,
+    };
+    const crossed = distribute(scratch, edges, box);
+    const travel = if (comptime grows(@TypeOf(scratch))) try crossed else crossed;
+    var active: std.ArrayList(CrossingOf(Index)) = .initBuffer(scratch.crossings[0..]);
+    const left: f64 = @floatFromInt(mask.left);
+    const top: f64 = @floatFromInt(mask.top);
+    for (0..mask.height) |row| {
+        const pixels = mask.pixels[row * mask.stride ..][0..mask.width];
+        const span = scanRow(scratch, &active, row, rule, left, top, pixels);
+        if (span.start >= span.end) {
+            @memset(pixels, 0);
+        } else {
+            @memset(pixels[0..span.start], 0);
+            @memset(pixels[span.end..], 0);
+        }
+    }
+    return travel;
+}
+
+// Get ready for the first row. Returns the same.
+fn distribute(scratch: anytype, edges: anytype, box: Box) Sampled(@TypeOf(scratch)) {
     const growing = comptime grows(@TypeOf(scratch));
     const Index = @TypeOf(scratch.heads[0]);
-    const top: f64 = @floatFromInt(mask.top);
+    const top: f64 = @floatFromInt(box.top);
     // Bucket edges by their first sampled strip. One bit per strip marks
     // where the active set changes, including edges that only end there.
-    @memset(scratch.heads[0 .. mask.height * samples], math.maxInt(Index));
-    @memset(scratch.breaks[0..mask.height], 0);
+    @memset(scratch.heads[0 .. box.height * samples], math.maxInt(Index));
+    @memset(scratch.breaks[0..box.height], 0);
     var travel: usize = 0;
     var visible: usize = 0;
     for (edges, 0..) |*edge, index| {
-        const range = sampleRange(Index, .{ edge.low[1], edge.high[1] }, top, mask.height);
+        const range = sampleRange(Index, .{ edge.low[1], edge.high[1] }, top, box.height);
         const start = range[0];
         const end = range[1];
         if (start == end) continue;
@@ -503,17 +718,13 @@ fn sampled(scratch: anytype, edges: anytype, rule: Rule, mask: Mask) Sampled(@Ty
         scratch.heads[start] = @intCast(index);
         edge.end = end;
         scratch.breaks[start / samples] |= @as(u32, 1) << @truncate(start);
-        if (end / samples < mask.height) scratch.breaks[end / samples] |= @as(
+        if (end / samples < box.height) scratch.breaks[end / samples] |= @as(
             u32,
             1,
         ) << @truncate(end);
     }
     if (growing) try scratch.admit(visible, travel / samples);
-    var active: std.ArrayList(CrossingOf(Index)) = .initBuffer(scratch.crossings[0..]);
-    for (0..mask.height) |row| {
-        const pixels = mask.pixels[row * mask.stride ..][0..mask.width];
-        scanRow(scratch, &active, row, rule, @floatFromInt(mask.left), top, pixels);
-    }
+    Changes.of(scratch, box.width).clear();
     return travel / samples;
 }
 
@@ -526,7 +737,7 @@ fn sampleRange(comptime Index: type, y: Vec, top: f64, height: usize) @Vector(2,
     // Round up to a half-strip before translating, then truncate after
     // clipping. An exact midpoint stays in its strip; any value above it
     // rounds to the next strip, even just above a negative midpoint.
-    const index = @ceil(y * splat(2 * samples)) * splat(0.5);
+    const index = ceil(y * splat(2 * samples)) * splat(0.5);
     const limit = splat(@floatFromInt(height * samples));
     const clipped = @min(limit, @max(splat(0), index - splat(top * samples)));
     // Baseline x86 only converts to signed integers. GrowingScratch.side_max fits.
@@ -642,6 +853,7 @@ fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
     segments[segments.len - 1] = lineOf(@TypeOf(segments[0]), previous, end);
 }
 
+// Only changes the pixels in the span that it returns. The others are zero.
 fn scanRow(
     scratch: anytype,
     active: anytype,
@@ -650,9 +862,10 @@ fn scanRow(
     left: f64,
     top: f64,
     pixels: []u8,
-) void {
-    const coverage = scratch.coverage[0 .. pixels.len + 1];
-    @memset(coverage, .{});
+) Span {
+    // Edges that ended before this row are still there after it began.
+    if (active.items.len == 0 and scratch.breaks[row] == 0) return .{ .start = 0, .end = 0 };
+    const changes: Changes = .of(scratch, pixels.len);
     var breaks = scratch.breaks[row] & ~@as(u32, 1);
     // Between vertex events the set of edges is constant. Linear spans can
     // be summed from their first and last midpoints unless edges cross.
@@ -704,22 +917,32 @@ fn scanRow(
             end = (sample + end) / 2;
             breaks |= @as(u32, 1) << @intCast(end);
         }
-        addSpans(coverage, left, active.items, rule, @floatFromInt(end - sample));
+        addSpans(changes, left, active.items, rule, @floatFromInt(end - sample));
         sample = end;
         breaks &= breaks -% 1;
     }
-    var area: i64 = 0;
-    for (pixels, coverage[0..pixels.len]) |*pixel, delta| {
-        area += delta.full;
-        pixel.* = @intCast(@divFloor(
-            (area - delta.part) * 255 + samples * area_unit / 2,
-            samples * area_unit,
-        ));
-    }
+    return changes.take(pixels);
 }
 
 fn splat(value: f64) Vec {
     return @splat(value);
+}
+
+/// Whether @floor is an instruction. Without SSE4.1 it calls a function.
+const can_round = !builtin.cpu.arch.isX86() or builtin.cpu.has(.x86, .sse4_1);
+
+fn floor(x: Vec) Vec {
+    if (can_round) return @floor(x);
+    // At this size a number has no bits below one, so the sum rounds.
+    const large = splat(3 << 51);
+    const near = (x + large) - large;
+    const whole = near - @select(f64, near > x, splat(1), splat(0));
+    // Beyond that, x is whole itself. Not a number stays one.
+    return @select(f64, @abs(x) < splat(1 << 51), whole, x);
+}
+
+fn ceil(x: Vec) Vec {
+    return -floor(-x);
 }
 
 fn newCrossing(scratch: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
@@ -750,8 +973,8 @@ fn ordered(items: anytype) bool {
 
 // Only an even number of crossings can return winding to zero. Skip pairs
 // inside reinforced contours until the span closes.
-fn addSpans(coverage: []Column, origin: f64, crossings: anytype, rule: Rule, n: f64) void {
-    const limit = origin + @as(f64, @floatFromInt(coverage.len - 1));
+fn addSpans(changes: Changes, origin: f64, crossings: anytype, rule: Rule, n: f64) void {
+    const limit = origin + @as(f64, @floatFromInt(changes.columns.len - 1));
     var winding: i32 = 0;
     var start: usize = 0;
     var i: usize = 0;
@@ -766,8 +989,8 @@ fn addSpans(coverage: []Column, origin: f64, crossings: anytype, rule: Rule, n: 
         // crossings are ordered at both endpoints, so only the outer bounds matter.
         const first: Vec = .{ a[0], b[0] };
         const last: Vec = .{ a[1], b[1] };
-        const cols = @floor(first);
-        if (@reduce(.And, cols == @floor(last)) and cols[0] >= origin and cols[1] < limit) {
+        const cols = floor(first);
+        if (@reduce(.And, cols == floor(last)) and cols[0] >= origin and cols[1] < limit) {
             const full: i64 = @intFromFloat(n * area_unit);
             const fraction = (first + last) * splat(0.5) - cols;
             const part: @Vector(
@@ -776,13 +999,15 @@ fn addSpans(coverage: []Column, origin: f64, crossings: anytype, rule: Rule, n: 
             ) = @intFromFloat(fraction * splat(area_unit * n) + splat(0.5));
             const left: usize = @intFromFloat(cols[0] - origin);
             const right: usize = @intFromFloat(cols[1] - origin);
-            coverage[left].full += full;
-            coverage[left].part += part[0];
-            coverage[right].full -= full;
-            coverage[right].part -= part[1];
+            const from = changes.at(left);
+            from.full += full;
+            from.part += part[0];
+            const to = changes.at(right);
+            to.full -= full;
+            to.part -= part[1];
         } else {
-            addCrossing(coverage, origin, a, n, 1);
-            addCrossing(coverage, origin, b, n, -1);
+            addCrossing(changes, origin, a, n, 1);
+            addCrossing(changes, origin, b, n, -1);
         }
     }
     std.debug.assert(winding == 0);
@@ -790,27 +1015,28 @@ fn addSpans(coverage: []Column, origin: f64, crossings: anytype, rule: Rule, n: 
 
 // Start full coverage at the first column, then subtract the fraction to
 // the left of the crossing in each column it touches.
-noinline fn addCrossing(coverage: []Column, left: f64, x: Vec, n: f64, sign: i64) void {
-    const width: i64 = @intCast(coverage.len - 1);
+noinline fn addCrossing(changes: Changes, left: f64, x: Vec, n: f64, sign: i64) void {
+    const width: i64 = @intCast(changes.columns.len - 1);
     const full: i64 = @intFromFloat(n * area_unit);
-    const columns = @floor(x);
+    const columns = floor(x);
     const a: i64 = @intFromFloat(columns[0] - left);
     if (columns[0] == columns[1] and a >= 0 and a < width) {
         const col: usize = @intCast(a);
         const part: i64 = @intFromFloat(((x[0] + x[1]) * 0.5 - columns[0]) * (area_unit * n) + 0.5);
-        coverage[col].full += sign * full;
-        coverage[col].part += sign * part;
+        const column = changes.at(col);
+        column.full += sign * full;
+        column.part += sign * part;
     } else {
         const sorted: Vec = if (x[0] <= x[1]) x else .{ x[1], x[0] };
-        const start: i64 = @intFromFloat(@floor(sorted[0]) - left);
-        const end: i64 = @intFromFloat(@ceil(sorted[1]) - left);
+        const start: i64 = @intFromFloat(floor(sorted)[0] - left);
+        const end: i64 = @intFromFloat(ceil(sorted)[1] - left);
         const first: usize = @intCast(math.clamp(start, 0, width));
         const limit: usize = @intCast(math.clamp(end, 0, width));
-        coverage[first].full += sign * full;
+        changes.at(first).full += sign * full;
         for (first..limit) |col| {
             const local = sorted - splat(left + @as(f64, @floatFromInt(col)));
             const part: i64 = @intFromFloat(clippedSum(local, n) * area_unit + 0.5);
-            coverage[col].part += sign * part;
+            changes.at(col).part += sign * part;
         }
     }
 }
@@ -823,8 +1049,9 @@ fn clippedSum(x: Vec, n: f64) f64 {
     if (lo >= 1) return n;
     if (lo >= 0 and hi <= 1) return (lo + hi) * (0.5 * n);
     const step = (hi - lo) / (n - 1);
-    const first = if (lo < 0) @ceil(-lo / step) else 0;
-    const limit = if (hi > 1) @ceil((1 - lo) / step) else n;
+    const cut = ceil(Vec{ -lo, 1 - lo } / splat(step));
+    const first = if (lo < 0) cut[0] else 0;
+    const limit = if (hi > 1) cut[1] else n;
     return n - limit + (limit - first) * (lo + (first + limit - 1) * (0.5 * step));
 }
 
@@ -1530,7 +1757,7 @@ noinline fn multiColumnArea(coverage: []i64, x: Vec, scaled: f64, full: i64, sig
     var col: usize = @intFromFloat(lo);
     var previous = full;
     {
-        const base = @floor(lo) + 1 - lo;
+        const base = floor(splat(lo))[0] + 1 - lo;
         const triangle: i64 = @intFromFloat(0.5 * base * base * scale + 0.5);
         coverage[col] += sign * triangle;
         previous -= triangle;
@@ -1544,7 +1771,7 @@ noinline fn multiColumnArea(coverage: []i64, x: Vec, scaled: f64, full: i64, sig
         previous = part;
     }
     if (hi < right) {
-        const base = hi - @floor(hi);
+        const base = hi - floor(splat(hi))[0];
         const triangle: i64 = @intFromFloat(0.5 * base * base * scale + 0.5);
         coverage[last] += sign * (previous - triangle);
         coverage[last + 1] += sign * triangle;
@@ -1787,6 +2014,22 @@ test "a growing scratch paints the same bytes as a workspace" {
                 try stroke(scratch, commands, pen, mask);
         }
         try testing.expectEqualSlices(u8, &pixels[0], &pixels[1]);
+
+        // Rows leave out nothing but zeros.
+        const box: Box = .{ .width = 33, .height = 64, .left = -20, .top = -20 };
+        var rows = if (i % 5 < 2)
+            try fillRows(&growing, commands, if (i % 5 == 0) .nonzero else .even_odd, box)
+        else
+            try strokeRows(&growing, commands, pen, box);
+        var next: usize = 0;
+        while (rows.next()) |row| : (next = row.y + 1) {
+            try testing.expect(std.mem.allEqual(u8, pixels[0][next * 33 .. row.y * 33], 0));
+            const whole = pixels[0][row.y * 33 ..][0..33];
+            try testing.expect(std.mem.allEqual(u8, whole[0..row.x], 0));
+            try testing.expectEqualSlices(u8, whole[row.x..][0..row.levels.len], row.levels);
+            try testing.expect(std.mem.allEqual(u8, whole[row.x + row.levels.len ..], 0));
+        }
+        try testing.expect(std.mem.allEqual(u8, pixels[0][next * 33 ..], 0));
     }
 }
 
