@@ -1,7 +1,7 @@
 //! A path rasterizer in Zig: fills and strokes to 8-bit coverage masks, with no C.
 //! Coordinates are device pixels, y down. Nonzero fills use signed crossings.
-//! Curves flatten at uniform parameter steps with a 1/128 pixel per-axis tolerance.
-//! Whole glyphs flatten quadratics within 1/48 pixel, corrected for lost area.
+//! Curves flatten at uniform parameter steps with a 1/48 pixel per-axis tolerance,
+//! corrected for lost area.
 //! Whole glyphs integrate nonzero spans between vertex and crossing events.
 //! General paths and glyphs beyond the sweep budget use 32 strip midpoints per row.
 //! Crossings include the lower y value and exclude the higher one, so thin details
@@ -808,14 +808,22 @@ fn lineOf(comptime T: type, a: Vec, b: Vec) T {
         .{ .low = b, .high = a, .delta = -1 };
 }
 
-pub const tolerance = 1.0 / 128.0;
+pub const tolerance = 1.0 / 48.0;
 
 /// Equal steps of the parameter that keep the chords within the tolerance.
 pub fn cubicSegments(start: Vec, a: Vec, b: Vec, end: Vec) f64 {
     // Linear interpolation error per axis is at most max |B''| / (8 n²).
     // B'' is linear, so its endpoints suffice.
-    const bend = @max(@abs((b - a) - (a - start)), @abs((end - b) - (b - a)));
+    const first, const last = bends(start, a, b, end);
+    const bend = @max(@abs(first), @abs(last));
     return @max(1, @ceil(@sqrt(6 * @reduce(.Max, bend) / (8 * tolerance))));
+}
+
+/// A sixth of the second derivative of a cubic at its ends. It is linear between them.
+/// Moving an inner vertex back by it, times half the square of the step, returns
+/// the area that the chords lose, which is two thirds of the gap.
+pub fn bends(start: Vec, a: Vec, b: Vec, end: Vec) [2]Vec {
+    return .{ (start + b) - (a + a), (a + end) - (b + b) };
 }
 
 fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
@@ -836,6 +844,8 @@ fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
         edges.addManyAsSliceAssumeCapacity(@intFromFloat(count));
     const lo = @min(start, a, b, end);
     const hi = @max(start, a, b, end);
+    const first, const last = bends(start, a, b, end);
+    const half = splat(0.5 / (count * count));
     var steps: Vec = .{ 1, count - 1 };
     for (segments[0 .. segments.len - 1]) |*segment| {
         // Reversal must swap the weights exactly, even for loops. Pair like
@@ -845,7 +855,8 @@ fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
         const t = splat(weights[0]);
         const u = splat(weights[1]);
         const endpoints = start * u * u * u + end * t * t * t;
-        const p = endpoints + (u * t) * @as(Vec, @splat(3)) * (a * u + b * t);
+        const curve = endpoints + (u * t) * @as(Vec, @splat(3)) * (a * u + b * t);
+        const p = curve - (first * u + last * t) * half;
         const next = @select(f64, p < lo, lo, @select(f64, p > hi, hi, p));
         segment.* = lineOf(@TypeOf(segment.*), previous, next);
         previous = next;
@@ -1168,6 +1179,51 @@ test "quadratic and asymmetric cubic agree with independent vertical integration
     }
 }
 
+test "curves keep their area, filled and stroked" {
+    var scratch: Scratch = undefined;
+    var pixels: [32 * 32]u8 = undefined;
+    const mask: Mask = .{ .pixels = &pixels, .width = 32, .height = 32, .stride = 32 };
+    // A circle in four cubics, whose area is off by 0.03%.
+    const h = 0.5522847498;
+    for ([_]bool{ false, true }) |is_stroke| {
+        var missing: f64 = 0;
+        for (0..40) |i| {
+            const r = 3 + 0.25 * @as(f32, @floatFromInt(i));
+            const at = struct {
+                fn at(radius: f32, x: f32, y: f32) Point {
+                    return point(16 + radius * x, 16 + radius * y);
+                }
+            }.at;
+            const arc = struct {
+                fn arc(a: Point, b: Point, to: Point) Command {
+                    return .{ .cubic = .{ .control1 = a, .control2 = b, .to = to } };
+                }
+            }.arc;
+            const circle = [_]Command{
+                .{ .move = at(r, 1, 0) },
+                arc(at(r, 1, h), at(r, h, 1), at(r, 0, 1)),
+                arc(at(r, -h, 1), at(r, -1, h), at(r, -1, 0)),
+                arc(at(r, -1, -h), at(r, -h, -1), at(r, 0, -1)),
+                arc(at(r, h, -1), at(r, 1, -h), at(r, 1, 0)),
+                .close,
+            };
+            if (is_stroke) {
+                try stroke(&scratch, &circle, .{ .matrix = .{ 0.5, 0, 0, 0.5 } }, mask);
+            } else try fill(&scratch, &circle, .nonzero, mask);
+            var ink: f64 = 0;
+            for (pixels) |pixel| ink += @floatFromInt(pixel);
+            const wide = @as(f64, r);
+            const area = if (is_stroke) 2 * math.pi * wide else math.pi * wide * wide;
+            // How far the edge lies inside of where it should.
+            const around = if (is_stroke) area / wide else 2 * math.pi * wide;
+            missing += (area - ink / 255) / around;
+        }
+        // The sides of a stroke are chords too, which makes it a little thinner.
+        const tolerated: f64 = if (is_stroke) 0.016 else 0.004;
+        try testing.expectApproxEqAbs(0, missing / 40, tolerated);
+    }
+}
+
 test "retracing a cubic on a sample row leaves no coverage" {
     var scratch: Scratch = undefined;
     var pixels: [3]u8 = undefined;
@@ -1185,7 +1241,7 @@ test "retracing a cubic on a sample row leaves no coverage" {
         raised.cubic.control1.y += 4 * unit;
         raised.cubic.control2.y += 4 * unit;
         try fill(&scratch, &.{ .{ .move = start }, raised, .close }, rule, mask);
-        try testing.expectEqualSlices(u8, &.{ 0, 8, 0 }, &pixels);
+        try testing.expectEqualSlices(u8, &.{ 0, 6, 0 }, &pixels);
         try fill(&scratch, &.{ .{ .move = start }, forward, reverse, .close }, rule, mask);
         try testing.expectEqualSlices(u8, &.{ 0, 0, 0 }, &pixels);
     }
@@ -1271,8 +1327,8 @@ test "invalid paths, exhausted scratch and invalid masks never partially write" 
 }
 
 test "the closing edge must fit even when the curve is clipped" {
-    // ceil(sqrt(96 * bend)) leaves exactly one segment for close.
-    const bend = 43640;
+    // ceil(sqrt(36 * bend)) leaves exactly one segment for close.
+    const bend = 116373;
     var scratch: Scratch = undefined;
     var pixels: [1]u8 = .{42};
     const mask: Mask = .{ .pixels = &pixels, .width = 1, .height = 1, .stride = 1 };

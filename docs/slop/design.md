@@ -34,6 +34,16 @@ that do turn the corner. Take up to eight lengths and refuse more.
 
 A `GrowingScratch` takes any number of lengths.
 
+## Curves
+
+Cut a curve into equal steps whose chords stay within 1/48 pixel, and move the inner
+vertices outward by the area the chords lose. This is as exact as 1/128 pixel without
+the correction, and takes three fifths of the edges. A detailed map or small text is
+nearly all short curves, so it saves up to a quarter of the time there.
+
+Nothing corrects the arcs of round caps and joins, nor how far a chord may turn along
+a stroke, so those keep 1/128 pixel.
+
 ## Growing storage
 
 An icon has a known size, so `Workspace` can refuse what does not fit. A
@@ -90,10 +100,8 @@ which algorithm paints it, so keep SVG on the sampled path.
 
 Stream contours directly into edges instead of keeping a second command
 buffer. This saves scratch and lets more outlines fit the Zig path. The time
-a glyph takes follows its number of edges. Flatten TrueType curves within 1/48
-pixel, and move the inner vertices outward by the area the chords lose. This
-needs three fifths of the edges that a 1/128 pixel tolerance needs, for a
-smaller mean error. Cap the
+a glyph takes follows its number of edges, so flatten TrueType curves as other
+[curves](#curves). Cap the
 sweep at 32 active edges, 256 starts per row and 65,536 edge visits. On any
 limit, render the entire mask again with 32 samples per row. This costs an
 extra pass on dense glyphs but keeps memory bounded and the public text API

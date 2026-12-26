@@ -15,6 +15,10 @@ const Point = raster.Point;
 
 const Vec = @Vector(2, f64);
 
+/// How far a chord may lie from an arc, or from the side of a curve that turns, in
+/// pixels. Finer than for the path, as nothing corrects these for lost area.
+const arc_tolerance = 1.0 / 128.0;
+
 pub const Cap = enum { butt, round, square };
 pub const Join = enum {
     /// A bevel where the miter would exceed the limit.
@@ -107,7 +111,7 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
         .pen = pen,
         .inverse = .{ m[3] / area, -m[1] / area, -m[2] / area, m[0] / area },
         // A chord of an arc by θ is off by about rθ²/8, and cos θ by θ²/2.
-        .turn_min = @max(0.5, 1 - 4 * raster.tolerance / radius),
+        .turn_min = @max(0.5, 1 - 4 * arc_tolerance / radius),
         .dash = dash,
         .start_inked = dash.inked,
         // Rounding to f32 moves a point by 2^-24 of it. Each side before adds to that.
@@ -373,6 +377,7 @@ fn Stroker(comptime Edges: type) type {
 
         inline fn walk(self: *Self, a: Vec, b: Vec, end: Vec, last: Vec, count: f64) !void {
             const start = self.current;
+            const first_bend, const last_bend = raster.bends(start, a, b, end);
             // Halve a step while the path turns too far in it. A step in a gap adds no
             // edges, so count the steps to bound the work.
             const parts = 64;
@@ -395,6 +400,10 @@ fn Stroker(comptime Edges: type) type {
                         next = last;
                     }
                     if (part > 1 and dot(self.direction, next) < self.turn_min) continue;
+                    if (done + part != total) {
+                        const step = @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(total));
+                        to -= (u * first_bend + s * last_bend) * splat(step * step / 2);
+                    }
                     if (growing) {
                         try self.edges.spend(1);
                     } else {
