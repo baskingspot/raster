@@ -9,3 +9,7 @@ All notable changes to raster are recorded here. The format follows
 
 - `fill`, `stroke` and `Glyph`, moved from Framezero.
 - `GrowingScratch`, storage for `fill` and `stroke` that grows with an allocator. It takes any mask, path, dash pattern and finite coordinate, within `GrowingScratch.Limits`.
+
+### Changed
+
+- `stroke` ends a dash that ends at a corner with a cap and leaves out the join there. A closed contour still joins its last dash to its first.

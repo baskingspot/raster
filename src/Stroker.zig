@@ -98,6 +98,8 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
         .turn_min = @max(0.5, 1 - 4 * raster.tolerance / radius),
         .dash = dash,
         .start_inked = dash.inked,
+        // Rounding to f32 moves a point by 1/4096 pixel at most, up to 8192.
+        .slack = 1.0 / 1024.0 / radius,
         .cull = if (comptime raster.grows(@TypeOf(edges)))
             .{ .period = period, .radius = radius },
     };
@@ -173,6 +175,8 @@ fn Stroker(comptime Edges: type) type {
         /// Where the contour is in the pattern. Always inked without one.
         dash: Dash = .{},
         start_inked: bool = true,
+        /// How far from a corner a dash can end and still end at it.
+        slack: f64,
         /// To leave out what the mask doesn't show.
         cull: if (growing) Cull else void,
         /// Steps along curves, also in the gaps of a dashed line.
@@ -199,16 +203,19 @@ fn Stroker(comptime Edges: type) type {
         fn line(self: *Self, to: Vec) !void {
             const direction = self.along(to - self.current) orelse return self.nothing();
             try self.head(direction);
-            try self.advance(direction, to);
+            try self.advance(direction, to, true);
         }
 
-        /// Draw to the next point, but leave out the gaps of a dashed line.
-        fn advance(self: *Self, next: Vec, to: Vec) !void {
+        /// Draw to the next point, but leave out the gaps of a dashed line. The
+        /// point is a corner, or one of our own along a curve.
+        fn advance(self: *Self, next: Vec, to: Vec, corner: bool) !void {
             while (self.dash.left != math.inf(f64)) {
                 const step = apply(self.inverse, to - self.current);
                 const length = math.hypot(step[0], step[1]);
-                if (length <= self.dash.left) {
+                const slack = if (corner) self.slack else 0;
+                if (length <= self.dash.left + slack) {
                     self.dash.left -= length;
+                    if (self.dash.left <= slack) self.dash.left = 0;
                     break;
                 }
                 if (growing) {
@@ -276,12 +283,13 @@ fn Stroker(comptime Edges: type) type {
             switch (self.state) {
                 .idle => return error.InvalidPath,
                 .moved, .dot => self.start_direction = direction,
-                .drawing => if (self.dash.inked) try self.join(
-                    self.pen.join,
-                    self.current,
-                    self.direction,
-                    direction,
-                ),
+                .drawing => if (self.dash.inked) {
+                    if (self.dash.left == 0) {
+                        // The dash ends here, so it doesn't turn the corner.
+                        try self.cap(self.current, self.direction);
+                        self.dash.turn(self.pen.dashes);
+                    } else try self.join(self.pen.join, self.current, self.direction, direction);
+                },
             }
             self.state = .drawing;
             self.direction = direction;
@@ -376,7 +384,7 @@ fn Stroker(comptime Edges: type) type {
                         if (self.steps == self.edges.capacity) return error.PathCapacity;
                         self.steps += 1;
                     }
-                    try self.advance(next, to);
+                    try self.advance(next, to, done + part == total);
                     break;
                 }
                 done += part;
@@ -691,7 +699,8 @@ test "a dash that reaches the end of a closed contour joins the first one" {
         .{ .move = point(1.5, 1.5) }, .{ .line = point(6.5, 1.5) }, .{ .line = point(6.5, 6.5) },
         .{ .line = point(1.5, 6.5) }, .close,
     };
-    // Four pixels and a gap of two along 20. The last dash starts at 18.
+    // Four pixels and a gap of two along 20. The second dash ends at a corner,
+    // and the last starts at 18.
     try raster.stroke(
         &scratch,
         &square,
@@ -699,7 +708,7 @@ test "a dash that reaches the end of a closed contour joins the first one" {
         mask,
     );
     for (0..5) |x| try expectPixel(if (x == 0) 0 else 255, &pixels, x, 1);
-    for ([_]u8{ 0, 128, 255, 255, 255, 192 }, 1..) |ink, y| try expectPixel(ink, &pixels, 6, y);
+    for ([_]u8{ 0, 128, 255, 255, 255, 128 }, 1..) |ink, y| try expectPixel(ink, &pixels, 6, y);
     for ([_]u8{ 255, 255, 128, 0, 128, 255 }, 1..) |ink, y| try expectPixel(ink, &pixels, 1, y);
     // Behind a gap the first dash has a cap, half way through its pixel.
     try raster.stroke(
@@ -709,6 +718,48 @@ test "a dash that reaches the end of a closed contour joins the first one" {
         mask,
     );
     for ([_]u8{ 128, 128, 255 }, 1..) |ink, y| try expectPixel(ink, &pixels, 1, y);
+}
+
+test "a dash that ends at a corner has a cap there and no join" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [64]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 8, .height = 8, .stride = 8 };
+    // The dash or gap that ends at (6, 2) can miss it by a rounded coordinate.
+    for ([_]f32{ 0, 1e-5, -1e-5 }) |e| {
+        const square = [_]Command{
+            .{ .move = point(2, 2) }, .{ .line = point(6 + e, 2) }, .{ .line = point(6 + e, 6) },
+            .{ .line = point(2, 6) }, .close,
+        };
+        // Dashes as long as a side. The last one goes on into the first.
+        try raster.stroke(
+            &scratch,
+            &square,
+            .{ .matrix = .{ 1, 0, 0, 1 }, .dashes = &.{ 4, 0 } },
+            mask,
+        );
+        try expectPixel(255, &pixels, 1, 1);
+        for ([_][2]usize{ .{ 6, 1 }, .{ 6, 6 }, .{ 1, 6 } }) |xy|
+            try expectPixel(0, &pixels, xy[0], xy[1]);
+        for ([_][2]usize{ .{ 5, 1 }, .{ 6, 2 }, .{ 5, 6 }, .{ 1, 5 } }) |xy|
+            try expectPixel(255, &pixels, xy[0], xy[1]);
+        // Three sides, and a gap along the second.
+        for ([_]struct { Cap, u8 }{ .{ .butt, 0 }, .{ .square, 255 } }) |case| {
+            try raster.stroke(
+                &scratch,
+                square[0..4],
+                .{ .matrix = .{ 1, 0, 0, 1 }, .cap = case[0], .dashes = &.{4} },
+                mask,
+            );
+            for ([_][2]usize{ .{ 6, 1 }, .{ 6, 2 }, .{ 6, 6 } }) |xy|
+                try expectPixel(case[1], &pixels, xy[0], xy[1]);
+            try expectPixel(0, &pixels, 6, 3);
+        }
+    }
+    // One that turns the corner still joins.
+    try raster.stroke(&scratch, &.{
+        .{ .move = point(2, 2) }, .{ .line = point(6, 2) }, .{ .line = point(6, 6) },
+    }, .{ .matrix = .{ 1, 0, 0, 1 }, .dashes = &.{5} }, mask);
+    try expectPixel(255, &pixels, 6, 1);
 }
 
 test "a handle too short to see does not turn the end of a curve" {
