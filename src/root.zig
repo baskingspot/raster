@@ -953,19 +953,24 @@ fn newCrossing(scratch: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
 fn ordered(items: anytype) bool {
     const Item = @TypeOf(items[0]);
     std.debug.assert(items.len >= 2);
-    // Match std's insertion cutoff but keep its full sort out of the hot loop.
-    if (items.len > 24) {
-        @call(.never_inline, std.mem.sortUnstable, .{ Item, items, {}, Item.before });
-    } else {
-        // Shift a run once rather than swapping the new edge past each neighbor.
-        for (items[1..], 1..) |item, i| {
-            if (!Item.before({}, item, items[i - 1])) continue;
-            var j = i;
-            while (j > 0 and Item.before({}, item, items[j - 1])) : (j -= 1) {
-                items[j] = items[j - 1];
-            }
-            items[j] = item;
+    // Most edges keep their order from the strips above, so insertion is fastest.
+    // Shift a run once rather than swapping the new edge past each neighbor. Many
+    // edges in no order would take too long, and std's full sort stays out of the
+    // hot loop.
+    var shifts: usize = if (items.len > 24) 8 * items.len else math.maxInt(usize);
+    for (items[1..], 1..) |item, i| {
+        if (!Item.before({}, item, items[i - 1])) continue;
+        var j = i;
+        while (j > 0 and Item.before({}, item, items[j - 1])) : (j -= 1) {
+            items[j] = items[j - 1];
         }
+        items[j] = item;
+        if (i - j > shifts) {
+            @branchHint(.cold);
+            @call(.never_inline, std.mem.sortUnstable, .{ Item, items, {}, Item.before });
+            break;
+        }
+        shifts -= i - j;
     }
     for (items[1..], items[0 .. items.len - 1]) |b, a| if (a.x[1] > b.x[1]) return false;
     return true;
