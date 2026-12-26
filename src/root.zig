@@ -158,7 +158,7 @@ pub const GrowingScratch = struct {
     /// them between calls.
     pub const Limits = struct {
         /// Flattened edges that reach a row of the mask. Bounds the memory: each
-        /// takes up to 128 bytes, beside 132 bytes for each row of the mask and
+        /// takes up to 160 bytes, beside 132 bytes for each row of the mask and
         /// 16 for each column.
         edges: usize = 1 << 20,
         /// Bounds the time. Every piece of a curve or a round join, every dash
@@ -175,10 +175,12 @@ pub const GrowingScratch = struct {
 
     // Only fill and stroke use what follows.
     edges: []WideEdge = &.{},
+    /// Holds the next four.
+    block: []align(@alignOf(CrossingOf(u32))) u8 = &.{},
     heads: []u32 = &.{},
     breaks: []u32 = &.{},
-    crossings: []CrossingOf(u32) = &.{},
     coverage: []Column = &.{},
+    crossings: []CrossingOf(u32) = &.{},
     len: usize = 0,
     /// Edges we forgot because they reach no row of the mask.
     dropped: usize = 0,
@@ -202,10 +204,7 @@ pub const GrowingScratch = struct {
 
     pub fn deinit(self: *GrowingScratch) void {
         self.gpa.free(self.edges);
-        self.gpa.free(self.heads);
-        self.gpa.free(self.breaks);
-        self.gpa.free(self.crossings);
-        self.gpa.free(self.coverage);
+        self.gpa.free(self.block);
         self.* = undefined;
     }
 
@@ -225,17 +224,37 @@ pub const GrowingScratch = struct {
         self.edge_count = self.dropped + self.len;
         self.travel = 0;
         if (mask.width == 0 or mask.height == 0) return;
-        try replace(self.gpa, &self.heads, mask.height * samples);
-        try replace(self.gpa, &self.breaks, mask.height);
-        try replace(self.gpa, &self.coverage, mask.width + 1);
+        try self.reserve(mask.width, mask.height);
         self.travel = try sampled(self, self.edges[0..self.len], rule, mask);
+    }
+
+    // Put all but the edges in one block. An allocator can place separate
+    // arrays at the same offset in their pages, where the processor takes a
+    // write to one for a write to the other and waits.
+    fn reserve(self: *GrowingScratch, width: usize, height: usize) !void {
+        if (self.breaks.len >= height and self.coverage.len > width and
+            self.crossings.len >= self.len) return;
+        const rows = @max(self.breaks.len, height);
+        const columns = @max(self.coverage.len, width + 1);
+        const active = @max(self.crossings.len, self.edges.len);
+        const Item = @TypeOf(self.crossings[0]);
+        const strips = std.mem.alignForward(usize, rows * (samples + 1), 2) * @sizeOf(u32);
+        const pixels = columns * @sizeOf(Column);
+        const size = strips + pixels + active * @sizeOf(Item);
+        const block = try self.gpa.alignedAlloc(u8, .of(Item), size);
+        self.gpa.free(self.block);
+        self.block = block;
+        const words: []u32 = @ptrCast(block[0..strips]);
+        self.heads = words[0 .. rows * samples];
+        self.breaks = words[rows * samples ..][0..rows];
+        self.coverage = @ptrCast(@alignCast(block[strips..][0..pixels]));
+        self.crossings = @ptrCast(@alignCast(block[strips + pixels ..]));
     }
 
     // The last chance to fail, with the edges that the mask shows.
     fn admit(self: *GrowingScratch, visible: usize, travel: usize) !void {
         if (visible > @min(self.limits.edges, GrowingScratch.edges_max)) return error.PathCapacity;
         try self.spend(travel);
-        try replace(self.gpa, &self.crossings, visible);
     }
 
     pub fn spend(self: *GrowingScratch, work: usize) !void {
@@ -500,7 +519,7 @@ fn sampled(scratch: anytype, edges: anytype, rule: Rule, mask: Mask) Sampled(@Ty
 
 // Only growing storage can fail once the edges are there.
 fn Sampled(comptime Pointer: type) type {
-    return if (grows(Pointer)) error{ PathCapacity, OutOfMemory }!usize else usize;
+    return if (grows(Pointer)) error{PathCapacity}!usize else usize;
 }
 
 fn sampleRange(comptime Index: type, y: Vec, top: f64, height: usize) @Vector(2, Index) {
@@ -1826,7 +1845,7 @@ test "a failed allocation leaves the mask and a growing scratch intact" {
         .{ .move = point(0, 0) }, .{ .line = point(2, 0) }, .{ .line = point(2, 2) },
         .{ .line = point(0, 2) }, .close,
     };
-    for (0..5) |fail_index| {
+    for (0..2) |fail_index| {
         var failing = testing.FailingAllocator.init(testing.allocator, .{
             .fail_index = fail_index,
         });
