@@ -16,6 +16,13 @@ nearest lies within 1/256 pixel. Files round their coordinates, so such a point
 can lie to any side, and a miter shows where. A corner rounded by less than that
 is drawn as a sharp one, as in Cairo.
 
+Stroke a curve as a line if it has a hook at an end that nobody can see: both
+control points lie within 1/4 pixel and 0.3% of the length from the line, and one
+is so close to an end that the curve turns there by more than 1 in 8. The curve
+then strays less than 1/4 pixel, but its first or last direction would turn a cap
+or a join. Chrome and resvg draw a line there too. A flat curve without a hook
+keeps its shape.
+
 Cut dashes while stroking instead of splitting the path first. Measure them
 before the pen's transform, as the standard asks, along the same short pieces
 that the stroke uses, so a long curve can put a dash a small part of a pixel

@@ -14,3 +14,7 @@ All notable changes to raster are recorded here. The format follows
 ### Changed
 
 - `stroke` ends a dash that ends at a corner with a cap and leaves out the join there. A closed contour still joins its last dash to its first.
+
+### Fixed
+
+- `stroke` no longer turns the cap or join of a curve that looks like a line but ends in a hook too small to see.

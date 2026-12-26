@@ -320,6 +320,7 @@ fn Stroker(comptime Edges: type) type {
 
         fn cubic(self: *Self, a: Vec, b: Vec, end: Vec) !void {
             const start = self.current;
+            if (hookedLine(start, a, b, end)) return self.line(end);
             const first = self.tangent(a - start) orelse self.tangent(b - start) orelse
                 self.along(end - start) orelse
                 return self.nothing();
@@ -563,6 +564,26 @@ fn Stroker(comptime Edges: type) type {
             return if (math.isNormal(length)) v / splat(length) else null;
         }
     };
+}
+
+// Whether a curve looks like a line but turns away at an end, by a control point
+// that lies beside the end. The turn is too small to see, but a cap or a join
+// would show it.
+fn hookedLine(start: Vec, a: Vec, b: Vec, end: Vec) bool {
+    const chord = end - start;
+    const length = dot(chord, chord);
+    if (length == 0) return false;
+    var hooked = false;
+    for ([_]Vec{ a - start, b - start }) |c| {
+        const t = math.clamp(dot(c, chord) / length, 0, 1);
+        const off = c - chord * splat(t);
+        const far = dot(off, off);
+        if (far > @min(1e-5 * length, 1.0 / 16.0)) return false;
+        // Seen from the nearer end, how far along the line and how far beside it.
+        const near = @min(t, 1 - t);
+        if (far > @max(near * near * length / 64, 1.0 / 65536.0)) hooked = true;
+    }
+    return hooked;
 }
 
 // Turn from one direction toward another.
@@ -840,6 +861,49 @@ test "a handle too short to see does not turn the end of a curve" {
         );
     }
     try testing.expectEqualSlices(u8, &pixels[1], &pixels[0]);
+}
+
+test "a hook too small to see does not turn the end of a line" {
+    var scratch: raster.Scratch = undefined;
+    const start = point(8, 8);
+    const end = point(56, 8);
+    const line: Command = .{ .line = end };
+    // The first control point lies between the line's direction and its normal,
+    // the second one behind the end.
+    const hooks: Command = .{ .cubic = .{
+        .control1 = point(8.2, 8.1),
+        .control2 = point(56.1, 7.9),
+        .to = end,
+    } };
+    for ([_]raster.Join{ .miter, .bevel }) |join| {
+        var pixels: [2][64 * 32]u8 = undefined;
+        for (&pixels, [_]Command{ line, hooks }) |*out, first| {
+            try raster.stroke(
+                &scratch,
+                &.{ .{ .move = start }, first, .{ .line = point(56, 24) } },
+                .{ .matrix = .{ 10, 0, 0, 10 }, .cap = .square, .join = join },
+                .{ .pixels = out, .width = 64, .height = 32, .stride = 64 },
+            );
+        }
+        try testing.expectEqualSlices(u8, &pixels[0], &pixels[1]);
+    }
+
+    // A curve as flat without a hook keeps its shape.
+    var pixels: [2][64 * 32]u8 = undefined;
+    const shallow: Command = .{ .cubic = .{
+        .control1 = point(24, 8.14),
+        .control2 = point(40, 8.14),
+        .to = end,
+    } };
+    for (&pixels, [_]Command{ line, shallow }) |*out, first| {
+        try raster.stroke(
+            &scratch,
+            &.{ .{ .move = start }, first },
+            .{ .matrix = .{ 9, 0, 0, 9 } },
+            .{ .pixels = out, .width = 64, .height = 32, .stride = 64 },
+        );
+    }
+    try testing.expect(!std.mem.eql(u8, &pixels[0], &pixels[1]));
 }
 
 test "a nib wider than the turn sweeps all it passes" {
