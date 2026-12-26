@@ -221,14 +221,17 @@ fn Stroker(comptime Edges: type) type {
 
         /// Draw to the next point, but leave out the gaps of a dashed line. The
         /// point is a corner, or one of our own along a curve.
-        fn advance(self: *Self, next: Vec, to: Vec, corner: bool) !void {
+        inline fn advance(self: *Self, next: Vec, to: Vec, corner: bool) !void {
             while (self.dash.left != math.inf(f64)) {
                 const step = apply(self.inverse, to - self.current);
                 const length = math.hypot(step[0], step[1]);
-                const slack = if (corner) self.slack * @reduce(.Max, @abs(to)) else 0;
-                if (length <= self.dash.left + slack) {
+                const miss = @abs(length - self.dash.left);
+                if (corner and miss <= self.slack * @reduce(.Max, @abs(to))) {
+                    self.dash.left = 0;
+                    break;
+                }
+                if (length <= self.dash.left) {
                     self.dash.left -= length;
-                    if (self.dash.left <= slack) self.dash.left = 0;
                     break;
                 }
                 if (growing) {
