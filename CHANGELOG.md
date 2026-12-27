@@ -22,3 +22,4 @@ All notable changes to raster are recorded here. The format follows
 ### Fixed
 
 - `stroke` no longer turns the cap or join of a curve that looks like a line but ends in a hook too small to see.
+- `GrowingScratch` builds for `aarch64-macos`; clipping no longer uses an `f128` vector that the compiler rejects there.
