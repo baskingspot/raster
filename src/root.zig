@@ -424,15 +424,14 @@ pub const GrowingScratch = struct {
         const from = @max(whole.low[1], self.low[1]);
         const to = @min(whole.high[1], self.high[1]);
         if (!(from < to)) return;
-        const Wide = @Vector(2, f128);
-        const origin: Wide = @as(Vec, whole.low);
-        const delta = @as(Wide, @as(Vec, whole.high)) - origin;
-        const slope = delta[0] / delta[1];
-        const ends = @as(Wide, .{ from, to }) - @as(Wide, @splat(origin[1]));
-        const reached = @as(Wide, @splat(origin[0])) + ends * @as(Wide, @splat(slope));
-        const x: [2]f64 = @as(Vec, @floatCast(
-            @min(@max(reached, splat(self.low[0])), splat(self.high[0])),
-        ));
+        // One axis at a time, as Zig 0.17.1 can't compile vectors of f128 for macOS on ARM.
+        const origin: [2]f128 = .{ whole.low[0], whole.low[1] };
+        const slope = (whole.high[0] - origin[0]) / (whole.high[1] - origin[1]);
+        var x: [2]f64 = undefined;
+        for (&x, [_]f64{ from, to }) |*at, y| {
+            const reached = origin[0] + (y - origin[1]) * slope;
+            at.* = @floatCast(@min(@max(reached, self.low[0]), self.high[0]));
+        }
         // Stop at both sides on the way down. Next to one the line can be so
         // flat that the height rounds to an end, so don't get x from it.
         var stops: [4]Vec = .{ .{ x[0], from }, undefined, undefined, undefined };

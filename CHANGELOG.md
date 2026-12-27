@@ -21,4 +21,5 @@ All notable changes to raster are recorded here. The format follows
 
 ### Fixed
 
+- raster compiles for macOS on ARM, where `GrowingScratch` failed with `Invalid type for value`.
 - `stroke` no longer turns the cap or join of a curve that looks like a line but ends in a hook too small to see.
