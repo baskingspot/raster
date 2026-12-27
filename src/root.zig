@@ -808,15 +808,20 @@ fn lineOf(comptime T: type, a: Vec, b: Vec) T {
         .{ .low = b, .high = a, .delta = -1 };
 }
 
-pub const tolerance = 1.0 / 48.0;
+const tolerance = 1.0 / 48.0;
 
 /// Equal steps of the parameter that keep the chords within the tolerance.
 pub fn cubicSegments(start: Vec, a: Vec, b: Vec, end: Vec) f64 {
+    return cubicSegmentsWithin(tolerance, start, a, b, end);
+}
+
+/// The same for a tolerance in pixels.
+pub fn cubicSegmentsWithin(limit: f64, start: Vec, a: Vec, b: Vec, end: Vec) f64 {
     // Linear interpolation error per axis is at most max |B''| / (8 n²).
     // B'' is linear, so its endpoints suffice.
     const first, const last = bends(start, a, b, end);
     const bend = @max(@abs(first), @abs(last));
-    return @max(1, @ceil(@sqrt(6 * @reduce(.Max, bend) / (8 * tolerance))));
+    return @max(1, @ceil(@sqrt(6 * @reduce(.Max, bend) / (8 * limit))));
 }
 
 /// A sixth of the second derivative of a cubic at its ends. It is linear between them.

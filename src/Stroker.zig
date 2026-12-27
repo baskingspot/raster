@@ -15,8 +15,9 @@ const Point = raster.Point;
 
 const Vec = @Vector(2, f64);
 
-/// How far a chord may lie from an arc, or from the side of a curve that turns, in
-/// pixels. Finer than for the path, as nothing corrects these for lost area.
+/// How far a chord may lie from an arc, from the side of a curve that turns, or from a
+/// curve with dashes, in pixels. Finer than for other curves, as nothing corrects these
+/// for lost area.
 const arc_tolerance = 1.0 / 128.0;
 
 pub const Cap = enum { butt, round, square };
@@ -423,9 +424,13 @@ fn Stroker(comptime Edges: type) type {
                 return self.nothing();
             const last = self.tangent(end - b) orelse self.tangent(end - a) orelse
                 self.along(end - start) orelse first;
-            const count = raster.cubicSegments(start, a, b, end);
+            const is_dashed = self.dash.left != math.inf(f64);
+            const count = if (is_dashed)
+                raster.cubicSegmentsWithin(arc_tolerance, start, a, b, end)
+            else
+                raster.cubicSegments(start, a, b, end);
             if (growing) {
-                if (self.dash.left == math.inf(f64) and
+                if (!is_dashed and
                     !self.edges.uniform(count, start, a, b, end))
                 {
                     try self.head(first);
@@ -493,7 +498,9 @@ fn Stroker(comptime Edges: type) type {
                         next = last;
                     }
                     if (part > 1 and dot(self.direction, next) < self.turn_min) continue;
-                    if (done + part != total) {
+                    // Dashes are measured along the pieces, which this would make longer
+                    // than the curve.
+                    if (done + part != total and self.dash.left == math.inf(f64)) {
                         const step = @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(total));
                         to -= (u * first_bend + s * last_bend) * splat(step * step / 2);
                     }
@@ -928,6 +935,41 @@ test "a dash that reaches the end of a closed contour joins the first one" {
         mask,
     );
     for ([_]u8{ 128, 128, 255 }, 1..) |ink, y| try expectPixel(ink, &pixels, 1, y);
+}
+
+test "a dash ends where it should after most of a circle" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [32 * 32]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 32, .height = 32, .stride = 32 };
+    // Clockwise from the right around (16, 16) to the top, and half a pixel on.
+    const r = 12.0;
+    const h = 0.5522847498 * r;
+    try raster.stroke(&scratch, &.{
+        .{ .move = point(16 + r, 16) },
+        .{ .cubic = .{
+            .control1 = point(16 + r, 16 + h),
+            .control2 = point(16 + h, 16 + r),
+            .to = point(16, 16 + r),
+        } },
+        .{ .cubic = .{
+            .control1 = point(16 - h, 16 + r),
+            .control2 = point(16 - r, 16 + h),
+            .to = point(16 - r, 16),
+        } },
+        .{ .cubic = .{
+            .control1 = point(16 - r, 16 - h),
+            .control2 = point(16 - h, 16 - r),
+            .to = point(16, 16 - r),
+        } },
+        .{ .cubic = .{
+            .control1 = point(16 + h, 16 - r),
+            .control2 = point(16 + r, 16 - h),
+            .to = point(16 + r, 16),
+        } },
+    }, .{ .matrix = .{ 2, 0, 0, 2 }, .dashes = &.{ (1.5 * math.pi * r + 0.5) / 2.0, 100 } }, mask);
+    for ([_]usize{ 3, 4 }) |y| {
+        try testing.expectApproxEqAbs(128, @as(f32, @floatFromInt(pixels[y * 32 + 16])), 6);
+    }
 }
 
 test "a dash that ends at a corner has a cap there and no join" {
