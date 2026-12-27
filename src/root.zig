@@ -477,7 +477,7 @@ pub const GrowingScratch = struct {
         if (hi[1] <= self.low[1] or lo[1] >= self.high[1]) return;
         // Beside the mask only the winding counts, and the chord has the same.
         if (hi[0] <= self.low[0] or lo[0] >= self.high[0]) return self.append(start, end);
-        if (cubicSegments(start, a, b, end) <= piece_max) {
+        if (cubicSegments(tolerance, start, a, b, end) <= piece_max) {
             var storage: [piece_max]Edge = undefined;
             var pieces: Edges = .initBuffer(&storage);
             try cubic(&pieces, start, a, b, end);
@@ -808,15 +808,10 @@ fn lineOf(comptime T: type, a: Vec, b: Vec) T {
         .{ .low = b, .high = a, .delta = -1 };
 }
 
-const tolerance = 1.0 / 48.0;
+pub const tolerance = 1.0 / 48.0;
 
-/// Equal steps of the parameter that keep the chords within the tolerance.
-pub fn cubicSegments(start: Vec, a: Vec, b: Vec, end: Vec) f64 {
-    return cubicSegmentsWithin(tolerance, start, a, b, end);
-}
-
-/// The same for a tolerance in pixels.
-pub fn cubicSegmentsWithin(limit: f64, start: Vec, a: Vec, b: Vec, end: Vec) f64 {
+/// Equal steps of the parameter that keep the chords within the limit, in pixels.
+pub fn cubicSegments(limit: f64, start: Vec, a: Vec, b: Vec, end: Vec) f64 {
     // Linear interpolation error per axis is at most max |B''| / (8 n²).
     // B'' is linear, so its endpoints suffice.
     const first, const last = bends(start, a, b, end);
@@ -833,7 +828,7 @@ pub fn bends(start: Vec, a: Vec, b: Vec, end: Vec) [2]Vec {
 
 fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
     const growing = comptime grows(@TypeOf(edges));
-    const count = cubicSegments(start, a, b, end);
+    const count = cubicSegments(tolerance, start, a, b, end);
     if (growing and !edges.uniform(count, start, a, b, end))
         return edges.halve(start, a, b, end, 0);
     // Reject before converting n.

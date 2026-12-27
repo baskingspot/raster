@@ -49,9 +49,14 @@ the correction, and takes three fifths of the edges. A detailed map or small tex
 nearly all short curves, so it saves up to a quarter of the time there.
 
 Nothing corrects the arcs of round caps and joins, nor how far a chord may turn along
-a stroke, so those keep 1/128 pixel. So does a curve with dashes, without the
+a stroke, so those keep 1/128 pixel. So do two kinds of curves in strokes, without the
 correction. Dashes are measured along the pieces, which vertices farther outward make
-longer than the curve, and that adds up along it.
+longer than the curve, and that adds up along it. And a curve whose handles point more
+than a right angle apart can turn back within one long piece, which then passes the
+turn, and a wide nib leaves out what it covers there.
+
+Move the vertices of a stroke only across the curve. Where a curve slows down, its end
+can be closer than the correction along it, and the last piece would run backwards.
 
 ## Growing storage
 

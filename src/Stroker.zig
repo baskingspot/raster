@@ -16,7 +16,7 @@ const Point = raster.Point;
 const Vec = @Vector(2, f64);
 
 /// How far a chord may lie from an arc, from the side of a curve that turns, or from a
-/// curve with dashes, in pixels. Finer than for other curves, as nothing corrects these
+/// curve that is not gentle, in pixels. Finer than for other curves, as nothing corrects these
 /// for lost area.
 const arc_tolerance = 1.0 / 128.0;
 
@@ -426,13 +426,9 @@ fn Stroker(comptime Edges: type) type {
                 return self.nothing();
             const last = self.tangent(end - b) orelse self.tangent(end - a) orelse
                 self.along(end - start) orelse first;
-            const is_dashed = self.dash.left != math.inf(f64);
-            const count = if (is_dashed)
-                raster.cubicSegmentsWithin(arc_tolerance, start, a, b, end)
-            else
-                raster.cubicSegments(start, a, b, end);
+            const count = self.segments(a, b, end);
             if (growing) {
-                if (!is_dashed and
+                if (self.dash.left == math.inf(f64) and
                     !self.edges.uniform(count, start, a, b, end))
                 {
                     try self.head(first);
@@ -462,7 +458,7 @@ fn Stroker(comptime Edges: type) type {
                 self.direction = last;
                 return;
             }
-            const count = raster.cubicSegments(start, a, b, end);
+            const count = self.segments(a, b, end);
             if (count <= 64 or depth == raster.depth_max) {
                 if (self.cull.lifted) try self.butt(start, -self.direction);
                 self.cull.lifted = false;
@@ -475,8 +471,25 @@ fn Stroker(comptime Edges: type) type {
             try self.halve(halves[3], halves[4], end, last, depth + 1);
         }
 
+        /// Whether a curve from here can take long pieces. Dashes are measured along
+        /// the pieces, so they need short ones. So does a curve that may turn back,
+        /// as a long piece could pass the whole turn, which a wide nib would show.
+        fn isGentle(self: *const Self, a: Vec, b: Vec, end: Vec) bool {
+            const first = a - self.current;
+            const middle = b - a;
+            const last = end - b;
+            return self.dash.left == math.inf(f64) and dot(first, middle) >= 0 and
+                dot(middle, last) >= 0 and dot(first, last) >= 0;
+        }
+
+        fn segments(self: *const Self, a: Vec, b: Vec, end: Vec) f64 {
+            const limit: f64 = if (self.isGentle(a, b, end)) raster.tolerance else arc_tolerance;
+            return raster.cubicSegments(limit, self.current, a, b, end);
+        }
+
         inline fn walk(self: *Self, a: Vec, b: Vec, end: Vec, last: Vec, count: f64) !void {
             const start = self.current;
+            const is_gentle = self.isGentle(a, b, end);
             const first_bend, const last_bend = raster.bends(start, a, b, end);
             // Halve a step while the path turns too far in it. A step in a gap adds no
             // edges, so count the steps to bound the work.
@@ -500,11 +513,14 @@ fn Stroker(comptime Edges: type) type {
                         next = last;
                     }
                     if (part > 1 and dot(self.direction, next) < self.turn_min) continue;
-                    // Dashes are measured along the pieces, which this would make longer
-                    // than the curve.
-                    if (done + part != total and self.dash.left == math.inf(f64)) {
+                    // Give back the area that long pieces lose.
+                    if (done + part != total and is_gentle) {
                         const step = @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(total));
-                        to -= (u * first_bend + s * last_bend) * splat(step * step / 2);
+                        const back = (u * first_bend + s * last_bend) * splat(step * step / 2);
+                        // Only sideways, as the end can be closer than this along the path.
+                        const across = normal(speed);
+                        const square = dot(across, across);
+                        if (square != 0) to -= across * splat(dot(back, across) / square);
                     }
                     if (growing) {
                         try self.edges.spend(1);
@@ -1149,6 +1165,43 @@ test "a line covers what its corners cover apart, or all within reach of a round
             if (distance < radius - 0.72) try testing.expectEqual(255, level);
             if (distance > radius + 0.72) try testing.expectEqual(0, level);
         }
+    }
+}
+
+test "a curve that slows down before its end stops there" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [256]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 16, .height = 16, .stride = 16 };
+    // It arrives from the right, and the last handle has no length.
+    try raster.stroke(&scratch, &.{
+        .{ .move = point(12, 13) },
+        .{ .cubic = .{
+            .control1 = point(12, 13.8),
+            .control2 = point(9, 14),
+            .to = point(9, 14),
+        } },
+    }, .{ .matrix = .{ 1, 0, 0, 1 }, .join = .round }, mask);
+    for (12..16) |y| for (pixels[y * 16 ..][0..8]) |level| try testing.expectEqual(0, level);
+    try testing.expect(pixels[13 * 16 + 8] < 16 and pixels[14 * 16 + 8] < 16);
+}
+
+test "a curve that turns back within one piece still sweeps a wide nib around" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [256]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 16, .height = 16, .stride = 16 };
+    // Each with a pixel that only the nib in the middle of the turn covers.
+    for ([_]struct { [4]Point, f64, usize, usize }{
+        .{ .{ point(7.3, 7.4), point(8.5, 8.7), point(7.7, 7.6), point(7.5, 8.2) }, 5, 4, 7 },
+        .{ .{ point(7.9, 7.5), point(7.5, 8.6), point(7.4, 8.5), point(8.2, 7.6) }, 5, 9, 4 },
+        .{ .{ point(7.6, 8.5), point(8.7, 8.3), point(8.9, 8.3), point(7.4, 8.4) }, 3, 6, 8 },
+        .{ .{ point(8.4, 8.2), point(7.5, 8.9), point(7.3, 8.5), point(8.3, 8.6) }, 3, 9, 7 },
+    }) |case| {
+        const p, const radius, const x, const y = case;
+        try raster.stroke(&scratch, &.{
+            .{ .move = p[0] },
+            .{ .cubic = .{ .control1 = p[1], .control2 = p[2], .to = p[3] } },
+        }, .{ .matrix = .{ radius, 0, 0, radius } }, mask);
+        try testing.expectEqual(255, pixels[y * 16 + x]);
     }
 }
 
