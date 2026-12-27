@@ -424,15 +424,17 @@ pub const GrowingScratch = struct {
         const from = @max(whole.low[1], self.low[1]);
         const to = @min(whole.high[1], self.high[1]);
         if (!(from < to)) return;
-        const Wide = @Vector(2, f128);
-        const origin: Wide = @as(Vec, whole.low);
-        const delta = @as(Wide, @as(Vec, whole.high)) - origin;
-        const slope = delta[0] / delta[1];
-        const ends = @as(Wide, .{ from, to }) - @as(Wide, @splat(origin[1]));
-        const reached = @as(Wide, @splat(origin[0])) + ends * @as(Wide, @splat(slope));
-        const x: [2]f64 = @as(Vec, @floatCast(
-            @min(@max(reached, splat(self.low[0])), splat(self.high[0])),
-        ));
+        const origin_x: f128 = whole.low[0];
+        const origin_y: f128 = whole.low[1];
+        const slope = (@as(f128, whole.high[0]) - origin_x) /
+            (@as(f128, whole.high[1]) - origin_y);
+        const min_x: f128 = self.low[0];
+        const max_x: f128 = self.high[0];
+        var x: [2]f64 = undefined;
+        for ([_]f64{ from, to }, 0..) |end, i| {
+            const reached = origin_x + (@as(f128, end) - origin_y) * slope;
+            x[i] = @floatCast(@min(@max(reached, min_x), max_x));
+        }
         // Stop at both sides on the way down. Next to one the line can be so
         // flat that the height rounds to an end, so don't get x from it.
         var stops: [4]Vec = .{ .{ x[0], from }, undefined, undefined, undefined };
@@ -440,7 +442,7 @@ pub const GrowingScratch = struct {
         const left = self.low[0];
         const right = self.high[0];
         for ([_]f64{ if (slope > 0) left else right, if (slope > 0) right else left }) |side| {
-            const height = origin[1] + (side - origin[0]) / slope;
+            const height = origin_y + (@as(f128, side) - origin_x) / slope;
             // Never true for a vertical line.
             if (!(height > from and height < to)) continue;
             stops[count] = .{ side, @floatCast(height) };
