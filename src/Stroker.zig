@@ -385,6 +385,8 @@ fn Stroker(comptime Edges: type) type {
             const before = corner.before;
             const after = corner.after;
             const cosine = dot(before, after);
+            // Straight back, where rounding can bring the cosine below -1.
+            if (cosine <= -1) return false;
             // How far along the other strip the triangles reach that each loses
             // inside, first to where the sides cross and then to the end of its own.
             const crossing = @sqrt(@max(0, 1 - cosine) / (1 + cosine));
@@ -1111,6 +1113,8 @@ test "a line covers what its corners cover apart, or all within reach of a round
                 from.x + reach * (random.float(f32) - 0.5),
                 from.y + reach * (random.float(f32) - 0.5),
             );
+            // Now and then straight back.
+            if (k > 1 and random.uintLessThan(u8, 8) == 0) p.* = points[k - 2];
         }
         var line: [points.len]Command = undefined;
         for (&line, points, 0..) |*command, p, k|
