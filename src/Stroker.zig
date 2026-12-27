@@ -86,6 +86,19 @@ const Dash = struct {
     }
 };
 
+/// Part of the outline along a line or a short piece of a curve. Its sides start and
+/// end across from each other.
+const Strip = struct {
+    left: [2]Vec,
+    right: [2]Vec,
+    /// Before the pen's matrix, as directions are.
+    step: Vec,
+    /// How much of its length no corner has taken.
+    room: f64,
+};
+
+const Corner = struct { p: Vec, before: Vec, after: Vec };
+
 const Cull = struct {
     /// The length of the whole pattern of dashes.
     period: f64,
@@ -114,6 +127,7 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
         .turn_min = @max(0.5, 1 - 4 * arc_tolerance / radius),
         .dash = dash,
         .start_inked = dash.inked,
+        .bow_max = arc_tolerance / radius,
         // Rounding to f32 moves a point by 2^-24 of it. Each side before adds to that.
         .slack = 1.0 / @as(f64, 1 << 20) / radius,
         .cull = if (comptime raster.grows(@TypeOf(edges)))
@@ -191,6 +205,11 @@ fn Stroker(comptime Edges: type) type {
         /// Where the contour is in the pattern. Always inked without one.
         dash: Dash = .{},
         start_inked: bool = true,
+        /// The last strip, and the corner after it, until we know the next one.
+        last: ?Strip = null,
+        corner: ?Corner = null,
+        /// How far a side may move where strips meet, in halves of the line's width.
+        bow_max: f64,
         /// How far from a corner a dash can end and still end at it, as a part
         /// of the corner's coordinates.
         slack: f64,
@@ -208,6 +227,7 @@ fn Stroker(comptime Edges: type) type {
 
         fn finish(self: *Self) !void {
             defer self.state = .idle;
+            try self.settle();
             if (self.state == .dot) {
                 // A line without length still shows its caps, along the x axis. Butt caps cancel.
                 self.start_direction = .{ 1, 0 };
@@ -308,7 +328,15 @@ fn Stroker(comptime Edges: type) type {
                         // The dash ends here, so it doesn't turn the corner.
                         try self.cap(self.current, self.direction);
                         self.dash.turn(self.pen.dashes);
-                    } else try self.join(self.pen.join, self.current, self.direction, direction);
+                    } else {
+                        // Without a strip in between there is nothing to meet.
+                        if (self.corner != null) try self.settle();
+                        if (@reduce(.Or, self.direction != direction)) self.corner = .{
+                            .p = self.current,
+                            .before = self.direction,
+                            .after = direction,
+                        };
+                    }
                 },
             }
             self.state = .drawing;
@@ -317,9 +345,74 @@ fn Stroker(comptime Edges: type) type {
 
         fn strip(self: *Self, direction: Vec, to: Vec) !void {
             const n = normal(direction);
-            try self.edge(self.at(self.current, n), self.at(to, n));
-            try self.edge(self.at(to, -n), self.at(self.current, -n));
+            const step = apply(self.inverse, to - self.current);
+            try self.lay(n, to, n, step);
             self.current = to;
+        }
+
+        /// Add a strip from here, between the ends of two normals.
+        fn lay(self: *Self, a: Vec, to: Vec, b: Vec, step: Vec) !void {
+            var next: Strip = .{
+                .left = .{ self.at(self.current, a), self.at(to, b) },
+                .right = .{ self.at(self.current, -a), self.at(to, -b) },
+                .step = step,
+                // The inner side of a turn is shorter than the path.
+                .room = lengthOf(step) - lengthOf(b - a),
+            };
+            if (self.corner) |corner| if (self.last) |*last| {
+                if (try self.meet(last, corner, &next)) self.corner = null;
+            };
+            try self.settle();
+            self.last = next;
+        }
+
+        /// Add the last strip and the corner after it.
+        fn settle(self: *Self) !void {
+            if (self.last) |last| {
+                try self.edge(last.left[0], last.left[1]);
+                try self.edge(last.right[1], last.right[0]);
+            }
+            self.last = null;
+            const corner = self.corner orelse return;
+            self.corner = null;
+            try self.wedge(self.pen.join, corner.p, corner.before, corner.after);
+        }
+
+        /// Let two strips end where their sides cross, which covers the same as both
+        /// with a wedge, in fewer edges. False if a strip is too short for that.
+        fn meet(self: *Self, last: *Strip, corner: Corner, next: *Strip) !bool {
+            const before = corner.before;
+            const after = corner.after;
+            const cosine = dot(before, after);
+            // How far along the other strip the triangles reach that each loses
+            // inside, first to where the sides cross and then to the end of its own.
+            const crossing = @sqrt(@max(0, 1 - cosine) / (1 + cosine));
+            const inset = @max(crossing, @abs(cross(before, after)));
+            if (!(inset <= last.room and inset <= next.room)) return false;
+            // A strip along a curve does not leave the corner in its direction.
+            const bow = @max(
+                @abs(cross(last.step, before)) / lengthOf(last.step),
+                @abs(cross(next.step, after)) / lengthOf(next.step),
+            );
+            if (!(inset * bow <= self.bow_max)) return false;
+            const limit = self.pen.miter_limit;
+            const pointed = switch (self.pen.join) {
+                .miter, .miter_clip => (1 + cosine) * limit * limit >= 2,
+                .round, .bevel => false,
+            };
+            const tip = (normal(before) + normal(after)) / splat(1 + cosine);
+            const is_right = cross(before, after) <= 0;
+            if (pointed or !is_right) {
+                last.left[1] = self.at(corner.p, tip);
+                next.left[0] = last.left[1];
+            }
+            if (pointed or is_right) {
+                last.right[1] = self.at(corner.p, -tip);
+                next.right[0] = last.right[1];
+            }
+            if (!pointed) try self.outside(self.pen.join, corner.p, before, after);
+            next.room -= inset;
+            return true;
         }
 
         fn cubic(self: *Self, a: Vec, b: Vec, end: Vec) !void {
@@ -433,8 +526,15 @@ fn Stroker(comptime Edges: type) type {
                 self.direction = next;
                 return;
             }
-            try self.side(from, normal(before), to, normal(next), step);
-            try self.side(to, -normal(next), from, -normal(before), -step);
+            const a = normal(before);
+            const b = normal(next);
+            if (cross(a, step + b) <= 0 and cross(b, step + a) <= 0) {
+                try self.lay(a, to, b, step);
+            } else {
+                try self.settle();
+                try self.side(from, a, to, b, step);
+                try self.side(to, -b, from, -a, -step);
+            }
             self.current = to;
             self.direction = next;
         }
@@ -454,14 +554,20 @@ fn Stroker(comptime Edges: type) type {
         }
 
         fn join(self: *Self, kind: Join, p: Vec, before: Vec, after: Vec) !void {
+            try self.settle();
+            try self.wedge(kind, p, before, after);
+        }
+
+        fn wedge(self: *Self, kind: Join, p: Vec, before: Vec, after: Vec) !void {
             if (@reduce(.And, before == after)) return;
-            // The nib's left side is outside in a right turn. Walk around the outside
-            // clockwise in either case, back along the right side.
-            const right = cross(before, after) <= 0;
-            const a = if (right) normal(before) else -normal(after);
-            const b = if (right) normal(after) else -normal(before);
+            const a, const b = outer(before, after);
             try self.edge(self.at(p, -b), p);
             try self.edge(p, self.at(p, -a));
+            try self.outside(kind, p, before, after);
+        }
+
+        fn outside(self: *Self, kind: Join, p: Vec, before: Vec, after: Vec) !void {
+            const a, const b = outer(before, after);
             const cosine = dot(before, after);
             const limit = self.pen.miter_limit;
             switch (kind) {
@@ -500,6 +606,8 @@ fn Stroker(comptime Edges: type) type {
         }
 
         fn butt(self: *Self, p: Vec, outward: Vec) !void {
+            // The next strip can begin elsewhere.
+            try self.settle();
             const n = normal(outward);
             try self.edge(self.at(p, n), self.at(p, -n));
         }
@@ -573,6 +681,13 @@ fn Stroker(comptime Edges: type) type {
             return if (math.isNormal(length)) v / splat(length) else null;
         }
     };
+}
+
+// The normals between which a corner is open. The nib's left side is outside in a
+// right turn. Walk around the outside clockwise in either case, back along the right side.
+fn outer(before: Vec, after: Vec) [2]Vec {
+    const right = cross(before, after) <= 0;
+    return if (right) .{ normal(before), normal(after) } else .{ -normal(after), -normal(before) };
 }
 
 // Whether a curve looks like a line but turns away at an end, by a control point
@@ -922,6 +1037,75 @@ test "a hook too small to see does not turn the end of a line" {
     try testing.expect(!std.mem.eql(u8, &pixels[0], &pixels[1]));
 }
 
+test "a line covers what its corners cover apart, or all within reach of a round nib" {
+    const gpa = testing.allocator;
+    var scratch: raster.GrowingScratch = .init(gpa, .{});
+    defer scratch.deinit();
+    var prng: std.Random.DefaultPrng = .init(testing.random_seed);
+    errdefer std.debug.print("seed {d}\n", .{testing.random_seed});
+    const random = prng.random();
+    const side = 32;
+    var whole: [side * side]u8 = undefined;
+    var apart: [side * side]u8 = undefined;
+    for (0..400) |i| {
+        const radius = 0.2 + 3 * random.float(f64);
+        const pen: Pen = .{
+            .matrix = .{ radius, 0, 0, radius },
+            .cap = if (i % 4 == 0) .round else .butt,
+            .join = switch (i % 4) {
+                0 => .round,
+                1 => .miter,
+                2 => .miter_clip,
+                else => .bevel,
+            },
+            .miter_limit = 1 + 3 * random.float(f64),
+        };
+        // Segments both longer and shorter than the nib is wide.
+        const reach = 0.5 + 12 * random.float(f32);
+        var points: [8]Point = undefined;
+        for (&points, 0..) |*p, k| {
+            const from = if (k == 0) point(side / 2, side / 2) else points[k - 1];
+            p.* = point(
+                from.x + reach * (random.float(f32) - 0.5),
+                from.y + reach * (random.float(f32) - 0.5),
+            );
+        }
+        var line: [points.len]Command = undefined;
+        for (&line, points, 0..) |*command, p, k|
+            command.* = if (k == 0) .{ .move = p } else .{ .line = p };
+        var mask: raster.Mask =
+            .{ .pixels = &whole, .width = side, .height = side, .stride = side };
+        try raster.stroke(&scratch, &line, pen, mask);
+        if (pen.join != .round) {
+            var corners: [points.len - 2][3]Command = undefined;
+            for (&corners, 0..) |*corner, k| corner.* = .{
+                .{ .move = points[k] }, .{ .line = points[k + 1] }, .{ .line = points[k + 2] },
+            };
+            mask.pixels = &apart;
+            const commands: *[3 * corners.len]Command = @ptrCast(&corners);
+            try raster.stroke(&scratch, commands, pen, mask);
+            try testing.expectEqualSlices(u8, &apart, &whole);
+            continue;
+        }
+        for (whole, 0..) |level, k| {
+            const center: Vec = .{
+                @as(f64, @floatFromInt(k % side)) + 0.5,
+                @as(f64, @floatFromInt(k / side)) + 0.5,
+            };
+            var distance = math.inf(f64);
+            for (points[1..], points[0 .. points.len - 1]) |p, q| {
+                const from: Vec = .{ q.x, q.y };
+                const along = Vec{ p.x, p.y } - from;
+                const t = math.clamp(dot(center - from, along) / dot(along, along), 0, 1);
+                distance = @min(distance, lengthOf(center - from - along * splat(t)));
+            }
+            // Half the diagonal of a pixel, and how far the chords of an arc are off.
+            if (distance < radius - 0.72) try testing.expectEqual(255, level);
+            if (distance > radius + 0.72) try testing.expectEqual(0, level);
+        }
+    }
+}
+
 test "a nib wider than the turn sweeps all it passes" {
     var scratch: raster.Scratch = undefined;
     var pixels: [64]u8 = undefined;
@@ -1070,6 +1254,27 @@ test "a growing scratch skips the dashes and curves that lie far outside" {
             try expectPixel(if (ink) 255 else 0, &pixels, i % 8, i / 8);
         }
         try testing.expect(scratch.edge_count < 10000);
+    }
+    // A flat curve through the mask, after a corner far away that turns a little. The
+    // outline starts again where the curve comes into view, and not at that corner.
+    for ([_]f32{ -3e6, 3e6 }) |bend| {
+        const start = point(-1e8, 4);
+        const curve: Command = .{ .cubic = .{
+            .control1 = point(-3e7, 4 + bend),
+            .control2 = point(3e7, 4 - bend),
+            .to = point(1e8, 4),
+        } };
+        const nib: Pen = .{ .matrix = .{ 2, 0, 0, 2 } };
+        try raster.stroke(&scratch, &.{ .{ .move = start }, curve }, nib, mask);
+        const expected = pixels;
+        try testing.expect(!std.mem.allEqual(u8, &expected, 0));
+        try raster.stroke(
+            &scratch,
+            &.{ .{ .move = point(-1.1e8, 4) }, .{ .line = start }, curve },
+            nib,
+            mask,
+        );
+        try testing.expectEqualSlices(u8, &expected, &pixels);
     }
     // The nib covers the mask from a cap that is far away.
     try raster.stroke(&scratch, &.{

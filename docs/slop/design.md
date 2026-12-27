@@ -11,6 +11,13 @@ the offset curves directly takes fewer edges but leaves holes where a path
 turns tighter than the pen is wide. Cairo has them. A wide stroke along many
 curves can run out of edges, and then we refuse the icon.
 
+At most corners let both strips end where their sides cross instead of adding a
+wedge, which covers the same in fewer edges. Along a border with thousands of short
+lines the wedges were two thirds of all edges. Do this only if both strips reach past
+the corner as far as each loses a triangle inside, and past the corner at their other
+end too, or a hole would open in a tight zigzag. A strip along a curve leaves the
+corner at a slight angle, so its side moves a little. Allow 1/128 pixel for that.
+
 Take the direction at the end of a curve from the next control point if the
 nearest lies within 1/256 pixel. Files round their coordinates, so such a point
 can lie to any side, and a miter shows where. A corner rounded by less than that
