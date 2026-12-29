@@ -13,30 +13,14 @@ const Allocator = std.mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
 
+const Geometry = @import("geometry.zig");
 const Stroker = @import("Stroker.zig");
 
+pub const Command = Geometry.Command;
+pub const Point = Geometry.Point;
 pub const Cap = Stroker.Cap;
 pub const Join = Stroker.Join;
 pub const Pen = Stroker.Pen;
-
-pub const Point = struct {
-    x: f32,
-    y: f32,
-
-    pub fn checked(p: Point) !Vec {
-        if (!(@abs(p.x) <= coordinate_max and @abs(p.y) <= coordinate_max))
-            return error.InvalidPath;
-        return .{ p.x, p.y };
-    }
-};
-
-pub const Command = union(enum) {
-    move: Point,
-    line: Point,
-    quad: struct { control: Point, to: Point },
-    cubic: struct { control1: Point, control2: Point, to: Point },
-    close,
-};
 
 pub const Rule = enum { nonzero, even_odd };
 
@@ -53,24 +37,16 @@ pub const Mask = struct {
 pub const commands_max = 512;
 pub const edges_max = 2048;
 pub const side_max = 256;
-pub const coordinate_max = 1 << 20;
+pub const coordinate_max = Geometry.coordinate_max;
 const samples = 32;
 // Fixed-point column differences cancel exactly, so roundoff on one side
 // of a glyph cannot affect a later stem. Even edges_max * samples fits.
 const area_unit = 1 << 40;
 const Vec = @Vector(2, f64);
-pub const Edge = EdgeOf(u16);
-fn EdgeOf(comptime Index: type) type {
-    return struct {
-        low: [2]f64,
-        high: [2]f64,
-        delta: i32,
-        next: Index = undefined,
-        // Glyph continuation, overwritten with end strip when sampled.
-        end: Index = math.maxInt(Index),
-    };
-}
-pub const Edges = std.ArrayList(Edge);
+const EdgeOf = Geometry.EdgeOf;
+const lineOf = Geometry.lineOf;
+pub const Edge = Geometry.Edge;
+pub const Edges = Geometry.Edges;
 const Column = struct { full: i64 = 0, part: i64 = 0 };
 
 /// Where the coverage of one row changes. Clear between rows.
@@ -374,8 +350,7 @@ pub const GrowingScratch = struct {
     }
 
     pub fn vertex(p: Point) !Vec {
-        if (!(math.isFinite(p.x) and math.isFinite(p.y))) return error.InvalidPath;
-        return .{ p.x, p.y };
+        return Geometry.checkedFinite(p);
     }
 
     pub fn append(self: *GrowingScratch, a: Vec, b: Vec) !void {
@@ -498,18 +473,10 @@ pub const GrowingScratch = struct {
 };
 
 /// How often to halve a curve at most.
-pub const depth_max = 128;
+pub const depth_max = Geometry.depth_max;
 
 /// Halve a cubic: the controls of the first half, the middle, and those of the second.
-pub fn split(start: Vec, a: Vec, b: Vec, end: Vec) [5]Vec {
-    const half: Vec = @splat(0.5);
-    const first = (start + a) * half;
-    const top = (a + b) * half;
-    const last = (b + end) * half;
-    const left = (first + top) * half;
-    const right = (top + last) * half;
-    return .{ first, left, (left + right) * half, right, last };
-}
+pub const split = Geometry.split;
 
 /// Scratch for other limits. An edge takes 64 bytes.
 pub fn Workspace(command_limit: usize, edge_limit: usize, side: usize) type {
@@ -667,9 +634,7 @@ fn check(scratch: anytype, commands: []const Command, mask: Mask) !void {
 }
 
 /// Whether a pointer is to a GrowingScratch.
-pub fn grows(comptime Pointer: type) bool {
-    return Pointer == *GrowingScratch;
-}
+pub const grows = Geometry.grows;
 
 // Returns the pixels in height that the edges cross, all together.
 fn sampled(scratch: anytype, edges: anytype, rule: Rule, mask: Mask) Sampled(@TypeOf(scratch)) {
@@ -799,34 +764,16 @@ fn append(edges: anytype, a: Vec, b: Vec) !void {
     edges.appendBounded(line(a, b)) catch return error.PathCapacity;
 }
 
-pub fn line(a: Vec, b: Vec) Edge {
-    return lineOf(Edge, a, b);
-}
-
-fn lineOf(comptime T: type, a: Vec, b: Vec) T {
-    return if (a[1] < b[1])
-        .{ .low = a, .high = b, .delta = 1 }
-    else
-        .{ .low = b, .high = a, .delta = -1 };
-}
-
-pub const tolerance = 1.0 / 48.0;
+pub const line = Geometry.line;
+pub const tolerance = Geometry.tolerance;
 
 /// Equal steps of the parameter that keep the chords within the limit, in pixels.
-pub fn cubicSegments(limit: f64, start: Vec, a: Vec, b: Vec, end: Vec) f64 {
-    // Linear interpolation error per axis is at most max |B''| / (8 n²).
-    // B'' is linear, so its endpoints suffice.
-    const first, const last = bends(start, a, b, end);
-    const bend = @max(@abs(first), @abs(last));
-    return @max(1, @ceil(@sqrt(6 * @reduce(.Max, bend) / (8 * limit))));
-}
+pub const cubicSegments = Geometry.cubicSegments;
 
 /// A sixth of the second derivative of a cubic at its ends. It is linear between them.
 /// Moving an inner vertex back by it, times half the square of the step, returns
 /// the area that the chords lose, which is two thirds of the gap.
-pub fn bends(start: Vec, a: Vec, b: Vec, end: Vec) [2]Vec {
-    return .{ (start + b) - (a + a), (a + end) - (b + b) };
-}
+pub const bends = Geometry.bends;
 
 fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
     const growing = comptime grows(@TypeOf(edges));
@@ -2212,4 +2159,5 @@ test "a growing scratch clips fills that reach any distance" {
 
 test {
     _ = Stroker;
+    _ = @import("stroker_tests.zig");
 }
