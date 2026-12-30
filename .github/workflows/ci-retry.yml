@@ -20,4 +20,4 @@ jobs:
   retry:
     permissions:
       actions: write
-    uses: baskingspot/gh-actions/.github/workflows/ci-retry.yml@115e0a5db9a97f30bc35e54b947faa8a28824180 # v0.18.0
+    uses: baskingspot/gh-actions/.github/workflows/ci-retry.yml@c38f71100c8e98afee1090e09f984c3f3dc33b4f # v0.19.0
