@@ -1,0 +1,16 @@
+.{
+    .name = .raster_guide,
+    .version = "0.0.0",
+    .fingerprint = 0x4f2b6e1d8a3c97b5,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .raster = .{
+            .path = "../..",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "root.zig",
+    },
+}
