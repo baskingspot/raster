@@ -17,6 +17,16 @@ oracle:
     python3 test/oracle.py --samples 32 --growing
     python3 test/oracle.py --glyph
 
+[doc("Run benchmarks (fast by default); args pass to the binary: just bench --benchtime=250ms --filter=Fill")]
+[group("bench")]
+bench *ARGS:
+    zig build bench -- {{ ARGS }}
+
+[doc("Run every benchmark once: proves the suite builds and runs, without measuring")]
+[group("bench")]
+bench-smoke:
+    zig build bench -- --benchtime=8x --count=1 --no-env
+
 [doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), baskingspot-lint, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]
 lint:
