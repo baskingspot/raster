@@ -15,7 +15,7 @@ const testing = std.testing;
 const builtin = @import("builtin");
 
 const Geometry = @import("geometry.zig");
-const Stroker = @import("Stroker.zig");
+const Stroker = @import("stroker.zig");
 
 pub const Command = Geometry.Command;
 pub const Point = Geometry.Point;

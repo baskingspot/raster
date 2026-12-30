@@ -4,7 +4,7 @@ Moved from Framezero, where this rasterizer paints glyphs, icons and canvas path
 
 ## Strokes
 
-Stroke a path as a nonzero [fill of its outline](../../src/Stroker.zig).
+Stroke a path as a nonzero [fill of its outline](../../src/stroker.zig).
 Add up a strip along each segment, a wedge at each join and a cap at each end,
 which all wind the same way, and leave out the sides that cancel. Connecting
 the offset curves directly takes fewer edges but leaves holes where a path
