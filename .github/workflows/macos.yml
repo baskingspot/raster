@@ -1,0 +1,24 @@
+name: macos
+
+# macOS runners are advisory: GitHub cancels a hosted macOS job that never
+# acquires a runner, and a cancelled job fails the blocking ci workflow.
+# This calls the same shared workflow with macos: true so the macOS jobs
+# from .github/ci.yaml run separately and never hold CI or a release.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  macos:
+    permissions:
+      contents: read
+    uses: baskingspot/gh-actions/.github/workflows/ci.yml@115e0a5db9a97f30bc35e54b947faa8a28824180 # v0.18.0
+    with:
+      macos: true
+    secrets:
+      CACHIX_AUTH_TOKEN: ${{ secrets.CACHIX_AUTH_TOKEN }}
