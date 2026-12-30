@@ -120,7 +120,7 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
     const radius = pen.radius();
     if (!math.isFinite(radius) or !(pen.miter_limit >= 1)) return error.InvalidPath;
     const dash, const period = try firstDash(pen);
-    const growing = Geometry.grows(@TypeOf(edges));
+    const growing = comptime Geometry.grows(@TypeOf(edges));
     // A nib without area leaves no ink. Rounding can leave a trace of area, but
     // then a segment may have no direction before the matrix, and its strip
     // would be missing from the outline. Still reject an invalid path.
