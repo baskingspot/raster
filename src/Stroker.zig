@@ -35,6 +35,7 @@ pub const Join = enum {
 
 /// The matrix maps the unit circle to the nib, half the line's width in each
 /// direction, in pixels: x' = m[0] x + m[2] y and y' = m[1] x + m[3] y.
+// ast-grep-ignore: public-struct-field-default -- options bag: callers set cap, join, and dashes
 pub const Pen = struct {
     matrix: [4]f64,
     cap: Cap = .butt,

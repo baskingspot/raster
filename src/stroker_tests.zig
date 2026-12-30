@@ -1,6 +1,7 @@
 //! Tests for the rasterizer and the stroker over the public API.
 
 const std = @import("std");
+const print = std.debug.print;
 const math = std.math;
 const testing = std.testing;
 
@@ -24,7 +25,7 @@ fn point(x: f32, y: f32) Point {
 fn expectPixel(want: u8, pixels: *const [64]u8, x: usize, y: usize) !void {
     const found = pixels[y * 8 + x];
     if (@max(want, found) - @min(want, found) <= 2) return;
-    std.debug.print("expected {d} at ({d}, {d}), found {d}\n", .{ want, x, y, found });
+    print("expected {d} at ({d}, {d}), found {d}\n", .{ want, x, y, found });
     return error.WrongPixel;
 }
 
@@ -140,7 +141,7 @@ test "dashes and gaps take turns along each contour, from an offset" {
             .dashes = case[0],
             .dash_offset = case[1],
         };
-        errdefer std.debug.print("{any} from {d}\n", .{ case[0], case[1] });
+        errdefer print("{any} from {d}\n", .{ case[0], case[1] });
         try raster.stroke(&scratch, &rows, pen, mask);
         for (case[3], 0..) |ink, x| for (0..2) |y|
             try expectPixel(if (ink == 'x') 255 else if (ink == 'h') 128 else 0, &pixels, x, y);
@@ -347,7 +348,7 @@ test "a line covers what its corners cover apart, or all within reach of a round
     var scratch: raster.GrowingScratch = .init(gpa, .{});
     defer scratch.deinit();
     var prng: std.Random.DefaultPrng = .init(testing.random_seed);
-    errdefer std.debug.print("seed {d}\n", .{testing.random_seed});
+    errdefer print("seed {d}\n", .{testing.random_seed});
     const random = prng.random();
     const side = 32;
     var whole: [side * side]u8 = undefined;

@@ -8,6 +8,7 @@
 //! between samples can disappear. Coverage is rounded to the nearest A8 value.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const math = std.math;
 const Allocator = std.mem.Allocator;
 const testing = std.testing;
@@ -25,6 +26,7 @@ pub const Pen = Stroker.Pen;
 pub const Rule = enum { nonzero, even_odd };
 
 /// The mask bounds are the clip. Pixel (0, 0) starts at (left, top).
+// ast-grep-ignore: public-struct-field-default -- options bag: left and top default to the origin
 pub const Mask = struct {
     pixels: []u8,
     width: usize,
@@ -153,15 +155,26 @@ pub const GlyphScratch = struct {
     pub const side_max = math.maxInt(u16) / samples;
     pub const edges_max = none;
 
-    edges: []Edge = &.{},
-    heads: []u16 = &.{},
-    breaks: []u32 = &.{},
-    crossings: []Crossing = &.{},
-    coverage: []Column = &.{},
-    touched: []u64 = &.{},
+    edges: []Edge,
+    heads: []u16,
+    breaks: []u32,
+    crossings: []Crossing,
+    coverage: []Column,
+    touched: []u64,
 
     comptime {
-        std.debug.assert(GlyphScratch.edges_max * samples * area_unit <= math.maxInt(i64));
+        assert(GlyphScratch.edges_max * samples * area_unit <= math.maxInt(i64));
+    }
+
+    pub fn init() GlyphScratch {
+        return .{
+            .edges = &.{},
+            .heads = &.{},
+            .breaks = &.{},
+            .crossings = &.{},
+            .coverage = &.{},
+            .touched = &.{},
+        };
     }
 
     pub fn deinit(self: *GlyphScratch, gpa: Allocator) void {
@@ -212,6 +225,7 @@ pub const GrowingScratch = struct {
 
     /// A path that needs more gets error.PathCapacity before it paints. Change
     /// them between calls.
+    // ast-grep-ignore: public-struct-field-default -- options bag: edges and work have defaults
     pub const Limits = struct {
         /// Flattened edges that reach a row of the mask. Bounds the memory: each
         /// takes up to 160 bytes, beside 132 bytes for each row of the mask and
@@ -223,32 +237,32 @@ pub const GrowingScratch = struct {
     };
 
     gpa: Allocator,
-    limits: Limits = .{},
+    limits: Limits,
     /// Of the last path, as a measure of its cost.
-    edge_count: usize = 0,
+    edge_count: usize,
     /// The rows of the mask that its edges cross, all together.
-    travel: usize = 0,
+    travel: usize,
 
     // Only fill and stroke use what follows.
-    edges: []WideEdge = &.{},
+    edges: []WideEdge,
     /// Holds the next six.
-    block: []align(@alignOf(CrossingOf(u32))) u8 = &.{},
-    heads: []u32 = &.{},
-    breaks: []u32 = &.{},
-    coverage: []Column = &.{},
-    crossings: []CrossingOf(u32) = &.{},
-    touched: []u64 = &.{},
+    block: []align(@alignOf(CrossingOf(u32))) u8,
+    heads: []u32,
+    breaks: []u32,
+    coverage: []Column,
+    crossings: []CrossingOf(u32),
+    touched: []u64,
     /// The row that Rows returns.
-    levels: []u8 = &.{},
-    len: usize = 0,
+    levels: []u8,
+    len: usize,
     /// Edges we forgot because they reach no row of the mask.
-    dropped: usize = 0,
-    work: usize = 0,
-    top: f64 = 0,
-    height: usize = 0,
+    dropped: usize,
+    work: usize,
+    top: f64,
+    height: usize,
     /// The mask and a pixel around it.
-    low: Vec = @splat(0),
-    high: Vec = @splat(0),
+    low: Vec,
+    high: Vec,
 
     const WideEdge = EdgeOf(u32);
     /// Edges to here need no clipping: a column still fits an integer, and
@@ -258,7 +272,27 @@ pub const GrowingScratch = struct {
     const piece_max = 8;
 
     pub fn init(gpa: Allocator, limits: Limits) GrowingScratch {
-        return .{ .gpa = gpa, .limits = limits };
+        return .{
+            .gpa = gpa,
+            .limits = limits,
+            .edge_count = 0,
+            .travel = 0,
+            .edges = &.{},
+            .block = &.{},
+            .heads = &.{},
+            .breaks = &.{},
+            .coverage = &.{},
+            .crossings = &.{},
+            .touched = &.{},
+            .levels = &.{},
+            .len = 0,
+            .dropped = 0,
+            .work = 0,
+            .top = 0,
+            .height = 0,
+            .low = @splat(0),
+            .high = @splat(0),
+        };
     }
 
     pub fn deinit(self: *GrowingScratch) void {
@@ -290,7 +324,13 @@ pub const GrowingScratch = struct {
     fn rows(self: *GrowingScratch, rule: Rule, box: Box) !Rows {
         self.edge_count = self.dropped + self.len;
         self.travel = 0;
-        var result: Rows = .{ .scratch = self, .box = box, .rule = rule };
+        var result: Rows = .{
+            .scratch = self,
+            .box = box,
+            .rule = rule,
+            .active = .empty,
+            .y = 0,
+        };
         if (box.width == 0 or box.height == 0) {
             result.box.height = 0;
             return result;
@@ -480,9 +520,9 @@ pub const split = Geometry.split;
 
 /// Scratch for other limits. An edge takes 64 bytes.
 pub fn Workspace(command_limit: usize, edge_limit: usize, side: usize) type {
-    std.debug.assert(side * samples <= math.maxInt(u16));
-    std.debug.assert(edge_limit <= none);
-    std.debug.assert(edge_limit * samples * area_unit <= math.maxInt(i64));
+    assert(side * samples <= math.maxInt(u16));
+    assert(edge_limit <= none);
+    assert(edge_limit * samples * area_unit <= math.maxInt(i64));
     return struct {
         pub const command_capacity = command_limit;
         edges: [edge_limit]Edge,
@@ -535,6 +575,7 @@ pub fn stroke(scratch: anytype, commands: []const Command, pen: Pen, mask: Mask)
 }
 
 /// The pixels that Rows covers, which are the clip as those of a Mask are.
+// ast-grep-ignore: public-struct-field-default -- options bag: left and top default to the origin
 pub const Box = struct {
     width: usize,
     height: usize,
@@ -586,8 +627,8 @@ pub const Rows = struct {
     scratch: *GrowingScratch,
     box: Box,
     rule: Rule,
-    active: std.ArrayList(CrossingOf(u32)) = .empty,
-    y: usize = 0,
+    active: std.ArrayList(CrossingOf(u32)),
+    y: usize,
 
     pub const Row = struct {
         /// Of the first level, from the top left of the box.
@@ -873,7 +914,7 @@ fn scanRow(
                 i += 1;
             }
             if (inversions == 0 or ordered(active.items)) break;
-            std.debug.assert(end > sample + 1);
+            assert(end > sample + 1);
             end = (sample + end) / 2;
             breaks |= @as(u32, 1) << @intCast(end);
         }
@@ -912,7 +953,7 @@ fn newCrossing(scratch: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
 
 fn ordered(items: anytype) bool {
     const Item = @TypeOf(items[0]);
-    std.debug.assert(items.len >= 2);
+    assert(items.len >= 2);
     // Most edges keep their order from the strips above, so insertion is fastest.
     // Shift a run once rather than swapping the new edge past each neighbor. Many
     // edges in no order would take too long, and std's full sort stays out of the
@@ -975,7 +1016,7 @@ fn addSpans(changes: Changes, origin: f64, crossings: anytype, rule: Rule, n: f6
             addCrossing(changes, origin, b, n, -1);
         }
     }
-    std.debug.assert(winding == 0);
+    assert(winding == 0);
 }
 
 // Start full coverage at the first column, then subtract the fraction to
@@ -1364,15 +1405,19 @@ const work_max = 1 << 20;
 pub const Glyph = struct {
     edges: Edges,
     origin: Vec,
-    extent: Vec = @splat(0),
-    open: bool = false,
-    first: Vec = undefined,
-    current: Vec = undefined,
+    extent: Vec,
+    open: bool,
+    first: Vec,
+    current: Vec,
 
     pub fn init(scratch: anytype, left: i32, top: i32) Glyph {
         return .{
             .edges = .initBuffer(scratch.edges[0..]),
             .origin = .{ @floatFromInt(left), @floatFromInt(top) },
+            .extent = @splat(0),
+            .open = false,
+            .first = undefined,
+            .current = undefined,
         };
     }
 
@@ -1483,8 +1528,8 @@ const alpha_unit = 1 << 44;
 const active_max = @bitSizeOf(Slots);
 const visits_max = 65536;
 comptime {
-    std.debug.assert(255 * alpha_unit < 1 << 52);
-    std.debug.assert(active_max * 255 * alpha_unit + 2 * visits_max <= math.maxInt(i64));
+    assert(255 * alpha_unit < 1 << 52);
+    assert(active_max * 255 * alpha_unit + 2 * visits_max <= math.maxInt(i64));
 }
 const Boundary = struct {
     edge: *const Edge,
@@ -1717,7 +1762,7 @@ inline fn bands(
                 b.x += hit.fraction * (b.end - b.x);
             }
         }
-        std.debug.assert(winding == 0);
+        assert(winding == 0);
         if (hit.index == 0) {
             // Sorting changes slots, but not the next departure time.
             if (!in_order and departures.due != 0) {
@@ -1857,7 +1902,7 @@ test "glyph rejects open contours and incomplete control boxes before writing" {
 
 test "integer translation preserves the restart decision and the whole glyph" {
     const width = 142;
-    var scratch: GlyphScratch = .{};
+    var scratch: GlyphScratch = .init();
     defer scratch.deinit(testing.allocator);
     try scratch.reserve(testing.allocator, 4096, width, 24);
     var expected: [width * 24]u8 = undefined;
@@ -1905,7 +1950,7 @@ test "glyph workspace samples the last pixel at its exact edge and size limits" 
     const gpa = testing.allocator;
     const side = GlyphScratch.side_max;
     const right: f32 = @floatFromInt(side);
-    var scratch: GlyphScratch = .{};
+    var scratch: GlyphScratch = .init();
     defer scratch.deinit(gpa);
     try testing.expectError(
         error.PathCapacity,
@@ -1942,7 +1987,7 @@ test "an outline far longer than any glyph fails before it paints" {
     const pixels = try testing.allocator.alloc(u8, side * side);
     defer testing.allocator.free(pixels);
     @memset(pixels, 7);
-    var scratch: GlyphScratch = .{};
+    var scratch: GlyphScratch = .init();
     defer scratch.deinit(testing.allocator);
     try scratch.reserve(testing.allocator, 6000, side, side);
     var g: Glyph = .init(&scratch, 0, 0);

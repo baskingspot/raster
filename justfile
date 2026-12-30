@@ -17,10 +17,11 @@ oracle:
     python3 test/oracle.py --samples 32 --growing
     python3 test/oracle.py --glyph
 
-[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
+[doc("Lint Zig, Nix, Markdown, the workflows, and this justfile: ziglint (rules and fmt), baskingspot-lint, nix fmt, oxfmt, actionlint, zizmor, and just --fmt")]
 [group("lint")]
 lint:
     ziglint
+    baskingspot-lint src
     ziglint fmt --check src test build.zig
     nix fmt -- --ci
     oxfmt --check README.md AGENTS.md .github

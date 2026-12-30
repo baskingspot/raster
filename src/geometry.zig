@@ -31,12 +31,21 @@ pub const tolerance = 1.0 / 48.0;
 pub const Edge = EdgeOf(u16);
 pub fn EdgeOf(comptime Index: type) type {
     return struct {
+        const Self = @This();
+
         low: [2]f64,
         high: [2]f64,
         delta: i32,
-        next: Index = undefined,
+        next: Index,
         // Glyph continuation, overwritten with end strip when sampled.
-        end: Index = math.maxInt(Index),
+        end: Index,
+
+        pub fn init(a: Vec, b: Vec) Self {
+            return if (a[1] < b[1])
+                .{ .low = a, .high = b, .delta = 1, .next = undefined, .end = math.maxInt(Index) }
+            else
+                .{ .low = b, .high = a, .delta = -1, .next = undefined, .end = math.maxInt(Index) };
+        }
     };
 }
 pub const Edges = std.ArrayList(Edge);
@@ -71,10 +80,7 @@ pub fn line(a: Vec, b: Vec) Edge {
 }
 
 pub fn lineOf(comptime T: type, a: Vec, b: Vec) T {
-    return if (a[1] < b[1])
-        .{ .low = a, .high = b, .delta = 1 }
-    else
-        .{ .low = b, .high = a, .delta = -1 };
+    return T.init(a, b);
 }
 
 /// Equal steps of the parameter that keep the chords within the limit, in pixels.
