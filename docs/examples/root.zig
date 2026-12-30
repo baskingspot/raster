@@ -115,7 +115,7 @@ test "growing storage clips coordinates at any distance" {
 
 test "growing storage limits reject before painting" {
     var scratch: raster.GrowingScratch = .init(testing.allocator, .{
-        .limits = .{ .edges = 1 },
+        .edges = 1,
     });
     defer scratch.deinit();
     var pixels: [8 * 8]u8 = @splat(7);

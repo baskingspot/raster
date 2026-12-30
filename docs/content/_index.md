@@ -213,7 +213,7 @@ try std.testing.expectEqual(@as(u8, 255), pixels[0]);
 
 ```zig
 var scratch: raster.GrowingScratch = .init(std.testing.allocator, .{
-    .limits = .{ .edges = 1 },
+    .edges = 1,
 });
 defer scratch.deinit();
 var pixels: [8 * 8]u8 = @splat(7);
