@@ -1,0 +1,6 @@
+jobs:
+  - recipe: ci
+  - recipe: test -Dtarget=x86_64-linux -Dcpu=baseline
+  - recipe: test -Doptimize=fast
+  - recipe: test
+    runners: [macos-26]

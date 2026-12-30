@@ -7,10 +7,10 @@ markdown := "README.md AGENTS.md CHANGELOG.md docs/content docs/config.toml docs
 default:
     @just --list
 
-[doc("Unit tests")]
+[doc("Unit tests; args pass to the build: just test -Doptimize=fast")]
 [group("test")]
-test:
-    zig build test --summary all
+test *ARGS:
+    zig build test --summary all {{ ARGS }}
 
 [doc("Check every pixel of generated polygons against exact arithmetic. Needs Python 3.10")]
 [group("test")]
