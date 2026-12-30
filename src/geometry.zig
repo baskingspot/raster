@@ -50,7 +50,7 @@ pub fn EdgeOf(comptime Index: type) type {
 }
 pub const Edges = std.ArrayList(Edge);
 
-/// Whether a pointer is to a GrowingScratch.
+/// Whether a pointer is to a type with a `gpa` field.
 pub fn grows(comptime Pointer: type) bool {
     return switch (@typeInfo(Pointer)) {
         .pointer => |pointer| @hasField(pointer.child, "gpa"),

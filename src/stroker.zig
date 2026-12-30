@@ -120,10 +120,13 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
     const radius = pen.radius();
     if (!math.isFinite(radius) or !(pen.miter_limit >= 1)) return error.InvalidPath;
     const dash, const period = try firstDash(pen);
+    const growing = Geometry.grows(@TypeOf(edges));
     // A nib without area leaves no ink. Rounding can leave a trace of area, but
     // then a segment may have no direction before the matrix, and its strip
-    // would be missing from the outline.
-    if (!(@abs(area) > 1e-12 * radius * radius)) return;
+    // would be missing from the outline. Still reject an invalid path.
+    if (!(@abs(area) > 1e-12 * radius * radius)) {
+        return validateStrokePath(growing, commands);
+    }
     var self: Stroker(@TypeOf(edges)) = .{
         .edges = edges,
         .pen = pen,
@@ -135,44 +138,79 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
         .bow_max = arc_tolerance / radius,
         // Rounding to f32 moves a point by 2^-24 of it. Each side before adds to that.
         .slack = 1.0 / @as(f64, 1 << 20) / radius,
-        .cull = if (comptime Geometry.grows(@TypeOf(edges)))
-            .{ .period = period, .radius = radius },
+        .cull = if (comptime growing) .{ .period = period, .radius = radius },
     };
-    for (commands) |command| switch (command) {
-        .move => |to| {
-            try self.finish();
-            self.start = try self.vertex(to);
-            self.current = self.start;
-            self.state = .moved;
-            self.dash = dash;
-        },
-        .line => |to| try self.line(try self.vertex(to)),
-        .quad => |q| {
-            const control = try self.vertex(q.control);
-            const to = try self.vertex(q.to);
-            const third: Vec = @splat(2.0 / 3.0);
-            try self.cubic(
-                self.current + (control - self.current) * third,
-                to + (control - to) * third,
-                to,
-            );
-        },
-        .cubic => |c| try self.cubic(
-            try self.vertex(c.control1),
-            try self.vertex(c.control2),
-            try self.vertex(c.to),
-        ),
-        .close => {
-            try self.line(self.start);
-            // Between two dashes, or a dash and a gap, both ends have caps instead.
-            if (self.state == .drawing and self.dash.inked and self.start_inked) {
-                try self.join(self.pen.join, self.start, self.direction, self.start_direction);
-                self.state = .idle;
-            }
-            try self.finish();
-        },
-    };
+    for (commands) |command| {
+        if (command != .move and self.state == .idle) return error.InvalidPath;
+        switch (command) {
+            .move => |to| {
+                try self.finish();
+                self.start = try self.vertex(to);
+                self.current = self.start;
+                self.state = .moved;
+                self.dash = dash;
+            },
+            .line => |to| try self.line(try self.vertex(to)),
+            .quad => |q| {
+                const control = try self.vertex(q.control);
+                const to = try self.vertex(q.to);
+                const third: Vec = @splat(2.0 / 3.0);
+                try self.cubic(
+                    self.current + (control - self.current) * third,
+                    to + (control - to) * third,
+                    to,
+                );
+            },
+            .cubic => |c| try self.cubic(
+                try self.vertex(c.control1),
+                try self.vertex(c.control2),
+                try self.vertex(c.to),
+            ),
+            .close => {
+                try self.line(self.start);
+                // Between two dashes, or a dash and a gap, both ends have caps instead.
+                if (self.state == .drawing and self.dash.inked and self.start_inked) {
+                    try self.join(self.pen.join, self.start, self.direction, self.start_direction);
+                    self.state = .idle;
+                }
+                try self.finish();
+            },
+        }
+    }
     try self.finish();
+}
+
+fn validateStrokePath(comptime growing: bool, commands: []const Command) !void {
+    var open = false;
+    for (commands) |command| switch (command) {
+        .move => |p| {
+            _ = try validateStrokeVertex(growing, p);
+            open = true;
+        },
+        .line => |p| {
+            if (!open) return error.InvalidPath;
+            _ = try validateStrokeVertex(growing, p);
+        },
+        .quad => |q| {
+            if (!open) return error.InvalidPath;
+            _ = try validateStrokeVertex(growing, q.control);
+            _ = try validateStrokeVertex(growing, q.to);
+        },
+        .cubic => |c| {
+            if (!open) return error.InvalidPath;
+            _ = try validateStrokeVertex(growing, c.control1);
+            _ = try validateStrokeVertex(growing, c.control2);
+            _ = try validateStrokeVertex(growing, c.to);
+        },
+        .close => {
+            if (!open) return error.InvalidPath;
+            open = false;
+        },
+    };
+}
+
+fn validateStrokeVertex(comptime growing: bool, p: Point) !Vec {
+    return if (growing) Geometry.checkedFinite(p) else p.checked();
 }
 
 /// Where in the pattern a contour starts, and the length of the pattern.
@@ -243,6 +281,7 @@ fn Stroker(comptime Edges: type) type {
         }
 
         fn line(self: *Self, to: Vec) !void {
+            if (self.state == .idle) return error.InvalidPath;
             const direction = self.along(to - self.current) orelse return self.nothing();
             try self.head(direction);
             try self.advance(direction, to, true);
@@ -423,6 +462,7 @@ fn Stroker(comptime Edges: type) type {
         }
 
         fn cubic(self: *Self, a: Vec, b: Vec, end: Vec) !void {
+            if (self.state == .idle) return error.InvalidPath;
             const start = self.current;
             if (hookedLine(start, a, b, end)) return self.line(end);
             const first = self.tangent(a - start) orelse self.tangent(b - start) orelse
@@ -550,8 +590,10 @@ fn Stroker(comptime Edges: type) type {
                 // A cusp or a turn tighter than we can follow. Treat it as a round join.
                 const direction = self.along(to - from) orelse before;
                 try self.join(.round, from, before, direction);
+                try self.mirrored(from, before, direction);
                 try self.strip(direction, to);
                 try self.join(.round, to, direction, next);
+                try self.mirrored(to, direction, next);
                 self.direction = next;
                 return;
             }
@@ -585,6 +627,15 @@ fn Stroker(comptime Edges: type) type {
         fn join(self: *Self, kind: Join, p: Vec, before: Vec, after: Vec) !void {
             try self.settle();
             try self.wedge(kind, p, before, after);
+        }
+
+        // Inside a curve the other half of the nib sweeps the turn as well.
+        fn mirrored(self: *Self, p: Vec, before: Vec, after: Vec) !void {
+            if (@reduce(.And, before == after)) return;
+            const a, const b = outer(before, after);
+            try self.edge(p, self.at(p, -a));
+            try self.arc(p, -a, -b, math.acos(math.clamp(dot(before, after), -1, 1)));
+            try self.edge(self.at(p, -b), p);
         }
 
         fn wedge(self: *Self, kind: Join, p: Vec, before: Vec, after: Vec) !void {

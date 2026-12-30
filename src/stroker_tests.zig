@@ -551,6 +551,42 @@ test "invalid strokes leave the mask alone, and a flat nib clears it" {
     }
 }
 
+test "a hairpin tighter than the finest step still sweeps a wide nib" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [24 * 24]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 24, .height = 24, .stride = 24 };
+    for ([_]f32{ 0.25, 0.05, 0.03, 0.01 }) |e| {
+        try raster.stroke(&scratch, &.{
+            .{ .move = point(10, 12 - e) },
+            .{ .cubic = .{
+                .control1 = point(13, 12 - e),
+                .control2 = point(13, 12 + e),
+                .to = point(10, 12 + e),
+            } },
+        }, .{ .matrix = .{ 4, 0, 0, 4 } }, mask);
+        try testing.expectEqual(255, pixels[11 * 24 + 9]);
+    }
+}
+
+test "a malformed stroke is InvalidPath for any nib" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [1]u8 = .{42};
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 1, .height = 1, .stride = 1 };
+    const line = [_]Command{.{ .line = point(1, 1) }};
+    const bad = [_]Command{ .{ .move = point(0, 0) }, .{ .line = point(math.nan(f32), 1) } };
+    const flat: Pen = .{ .matrix = .{ 1, 1, 1, 1 } };
+    try testing.expectError(error.InvalidPath, raster.stroke(&scratch, &line, flat, mask));
+    try testing.expectError(error.InvalidPath, raster.stroke(&scratch, &bad, flat, mask));
+    const curve = [_]Command{.{ .cubic = .{
+        .control1 = point(1e6, 0),
+        .control2 = point(-1e6, 5),
+        .to = point(4, 4),
+    } }};
+    const round: Pen = .{ .matrix = .{ 1, 0, 0, 1 } };
+    try testing.expectError(error.InvalidPath, raster.stroke(&scratch, &curve, round, mask));
+    try testing.expectEqual(42, pixels[0]);
+}
+
 test "a growing scratch skips the dashes and curves that lie far outside" {
     var scratch: raster.GrowingScratch = .init(testing.allocator, .{});
     defer scratch.deinit();

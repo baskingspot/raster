@@ -47,8 +47,8 @@ const area_unit = 1 << 40;
 const Vec = @Vector(2, f64);
 const EdgeOf = Geometry.EdgeOf;
 const lineOf = Geometry.lineOf;
-pub const Edge = Geometry.Edge;
-pub const Edges = Geometry.Edges;
+const Edge = Geometry.Edge;
+const Edges = Geometry.Edges;
 const Column = struct { full: i64 = 0, part: i64 = 0 };
 
 /// Where the coverage of one row changes. Clear between rows.
@@ -227,9 +227,10 @@ pub const GrowingScratch = struct {
     /// them between calls.
     // ast-grep-ignore: public-struct-field-default -- options bag: edges and work have defaults
     pub const Limits = struct {
-        /// Flattened edges that reach a row of the mask. Bounds the memory: each
-        /// takes up to 160 bytes, beside 132 bytes for each row of the mask and
-        /// 16 for each column.
+        /// Flattened edges that reach a row of the mask. The check runs after
+        /// flattening, so one curve can allocate up to 12,288 pieces first.
+        /// Each counted edge takes up to 160 bytes, beside 132 bytes for each
+        /// row of the mask and 16 for each column.
         edges: usize = 1 << 20,
         /// Bounds the time. Every piece of a curve or a round join, every dash
         /// and every row of the mask that an edge crosses counts as one.
@@ -369,9 +370,11 @@ pub const GrowingScratch = struct {
     }
 
     // The last chance to fail, with the edges that the mask shows.
-    fn admit(self: *GrowingScratch, visible: usize, travel: usize) !void {
+    fn admit(self: *GrowingScratch, visible: usize, travel: u64) !void {
         if (visible > @min(self.limits.edges, GrowingScratch.edges_max)) return error.PathCapacity;
-        try self.spend(travel);
+        const remaining: u64 = @intCast(self.limits.work -| self.work);
+        if (travel > remaining) return error.PathCapacity;
+        self.work += @intCast(travel);
     }
 
     pub fn spend(self: *GrowingScratch, work: usize) !void {
@@ -380,7 +383,7 @@ pub const GrowingScratch = struct {
     }
 
     /// The most edges that a Workspace can hold.
-    pub const exact_max = none;
+    const exact_max = none;
 
     /// Whether a Workspace could still hold the path. Until it can't, make the
     /// very same edges, because even one beside the mask can change how a tie
@@ -389,7 +392,7 @@ pub const GrowingScratch = struct {
         return self.dropped + self.len <= exact_max;
     }
 
-    pub fn vertex(p: Point) !Vec {
+    fn vertex(p: Point) !Vec {
         return Geometry.checkedFinite(p);
     }
 
@@ -513,10 +516,10 @@ pub const GrowingScratch = struct {
 };
 
 /// How often to halve a curve at most.
-pub const depth_max = Geometry.depth_max;
+const depth_max = Geometry.depth_max;
 
 /// Halve a cubic: the controls of the first half, the middle, and those of the second.
-pub const split = Geometry.split;
+const split = Geometry.split;
 
 /// Scratch for other limits. An edge takes 64 bytes.
 pub fn Workspace(command_limit: usize, edge_limit: usize, side: usize) type {
@@ -654,8 +657,11 @@ pub const Rows = struct {
                 @floatFromInt(self.box.top),
                 levels[0..self.box.width],
             );
-            if (span.start < span.end)
-                return .{ .x = span.start, .y = y, .levels = levels[span.start..span.end] };
+            var start = span.start;
+            var end = span.end;
+            while (start < end and levels[start] == 0) start += 1;
+            while (end > start and levels[end - 1] == 0) end -= 1;
+            if (start < end) return .{ .x = start, .y = y, .levels = levels[start..end] };
         }
         return null;
     }
@@ -674,8 +680,8 @@ fn check(scratch: anytype, commands: []const Command, mask: Mask) !void {
     if (!growing and commands.len > @TypeOf(scratch.*).command_capacity) return error.PathCapacity;
 }
 
-/// Whether a pointer is to a GrowingScratch.
-pub const grows = Geometry.grows;
+/// Whether a pointer is to a type with a `gpa` field.
+const grows = Geometry.grows;
 
 // Returns the pixels in height that the edges cross, all together.
 fn sampled(scratch: anytype, edges: anytype, rule: Rule, mask: Mask) Sampled(@TypeOf(scratch)) {
@@ -713,14 +719,15 @@ fn distribute(scratch: anytype, edges: anytype, box: Box) Sampled(@TypeOf(scratc
     // where the active set changes, including edges that only end there.
     @memset(scratch.heads[0 .. box.height * samples], math.maxInt(Index));
     @memset(scratch.breaks[0..box.height], 0);
-    var travel: usize = 0;
+    var travel: u64 = 0;
     var visible: usize = 0;
     for (edges, 0..) |*edge, index| {
         const range = sampleRange(Index, .{ edge.low[1], edge.high[1] }, top, box.height);
         const start = range[0];
         const end = range[1];
         if (start == end) continue;
-        travel += end - start;
+        const span: u64 = @intCast(end - start);
+        travel += span;
         if (growing) visible += 1;
         edge.next = scratch.heads[start];
         scratch.heads[start] = @intCast(index);
@@ -731,9 +738,14 @@ fn distribute(scratch: anytype, edges: anytype, box: Box) Sampled(@TypeOf(scratc
             1,
         ) << @truncate(end);
     }
-    if (growing) try scratch.admit(visible, travel / samples);
+    const rows = travel / samples;
+    if (comptime growing) {
+        try scratch.admit(visible, rows);
+        Changes.of(scratch, box.width).clear();
+        return @intCast(rows);
+    }
     Changes.of(scratch, box.width).clear();
-    return travel / samples;
+    return @intCast(rows);
 }
 
 // Only growing storage can fail once the edges are there.
@@ -805,16 +817,16 @@ fn append(edges: anytype, a: Vec, b: Vec) !void {
     edges.appendBounded(line(a, b)) catch return error.PathCapacity;
 }
 
-pub const line = Geometry.line;
-pub const tolerance = Geometry.tolerance;
+const line = Geometry.line;
+const tolerance = Geometry.tolerance;
 
 /// Equal steps of the parameter that keep the chords within the limit, in pixels.
-pub const cubicSegments = Geometry.cubicSegments;
+const cubicSegments = Geometry.cubicSegments;
 
 /// A sixth of the second derivative of a cubic at its ends. It is linear between them.
 /// Moving an inner vertex back by it, times half the square of the step, returns
 /// the area that the chords lose, which is two thirds of the gap.
-pub const bends = Geometry.bends;
+const bends = Geometry.bends;
 
 fn cubic(edges: anytype, start: Vec, a: Vec, b: Vec, end: Vec) !void {
     const growing = comptime grows(@TypeOf(edges));
@@ -2200,6 +2212,64 @@ test "a growing scratch clips fills that reach any distance" {
         const path = [_]Command{ .{ .move = point(0, 0) }, .{ .line = point(1, bad) }, .close };
         try testing.expectError(error.InvalidPath, fill(&scratch, &path, .nonzero, mask));
     }
+}
+
+test "rows skip a path beside the box and one that cancels" {
+    var scratch: GrowingScratch = .init(testing.allocator, .{});
+    defer scratch.deinit();
+    const beside = [_]Command{
+        .{ .move = point(-6, 1) }, .{ .line = point(-2, 1) },
+        .{ .line = point(-2, 5) }, .{ .line = point(-6, 5) },
+        .close,
+    };
+    const retraced = [_]Command{
+        .{ .move = point(1, 1) }, .{ .line = point(5, 1) }, .{ .line = point(5, 5) },
+        .{ .line = point(1, 5) }, .{ .line = point(1, 1) }, .{ .line = point(1, 5) },
+        .{ .line = point(5, 5) }, .{ .line = point(5, 1) }, .close,
+    };
+    for ([_][]const Command{ &beside, &retraced }) |path| {
+        var rows = try fillRows(&scratch, path, .nonzero, .{ .width = 8, .height = 8 });
+        try testing.expect(rows.next() == null);
+    }
+}
+
+test "a run crosses the words that mark changed columns" {
+    var scratch: Scratch = undefined;
+    var pixels: [130]u8 = undefined;
+    try fill(&scratch, &.{
+        .{ .move = point(10.5, 0) },  .{ .line = point(70.5, 0) },
+        .{ .line = point(70.5, 1) },  .{ .line = point(10.5, 1) },
+        .close,                       .{ .move = point(127.5, 0) },
+        .{ .line = point(129, 0) },   .{ .line = point(129, 1) },
+        .{ .line = point(127.5, 1) }, .close,
+    }, .nonzero, .{ .pixels = &pixels, .width = 130, .height = 1, .stride = 130 });
+    for (pixels, 0..) |level, x| {
+        const want: u8 = switch (x) {
+            10, 70, 127 => 128,
+            11...69, 128 => 255,
+            else => 0,
+        };
+        try testing.expectEqual(want, level);
+    }
+}
+
+// Proves something only with a 32-bit usize, such as -Dtarget=x86-linux.
+test "a path whose travel passes 32 bits is refused" {
+    const gpa = testing.allocator;
+    const count = 65536;
+    const path = try gpa.alloc(Command, 5 * count);
+    defer gpa.free(path);
+    for (0..count) |i| path[5 * i ..][0..5].* = .{
+        .{ .move = point(0, 0) },    .{ .line = point(1, 0) },
+        .{ .line = point(1, 1024) }, .{ .line = point(0, 1024) },
+        .close,
+    };
+    var scratch: GrowingScratch = .init(gpa, .{});
+    defer scratch.deinit();
+    try testing.expectError(
+        error.PathCapacity,
+        fillRows(&scratch, path, .nonzero, .{ .width = 1, .height = 1024 }),
+    );
 }
 
 test {
