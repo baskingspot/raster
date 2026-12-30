@@ -7,9 +7,9 @@ All notable changes to raster are recorded here. The format follows
 
 ### Added
 
-- `fill`, `stroke` and `Glyph`, moved from Framezero. `fill` and `stroke` paint paths into 8-bit coverage masks with 32 strip samples per row, cut curves into three fifths of the pieces and give back the area this loses, take 10 to 85% less time and paint the same bytes; lines paint the same bytes, and curves can change by a few levels. `stroke` takes up to a third less time on paths with many corners, ends a dash at a corner with a cap and no join, and no longer turns the cap or join of a curve that looks like a line but ends in a hook too small to see.
-- `GrowingScratch`, storage for `fill` and `stroke` that grows with an allocator. It takes any mask, path, dash pattern and finite coordinate, within `GrowingScratch.Limits`, and builds for `aarch64-macos`; clipping no longer uses an `f128` vector that the compiler rejects there. Initialize it with `GrowingScratch.init`; partial literals no longer compile because every field is required.
-- `GlyphScratch`, storage for `Glyph` that grows with an allocator. Initialize empty storage with `GlyphScratch.init`; `.{}` no longer compiles because every field is required.
+- `fill`, `stroke`, and `Glyph` paint paths into 8-bit coverage masks with no C. `fill` and `stroke` sample 32 strips per row; fills use nonzero or even-odd winding; strokes have caps, joins, a miter limit that bevels or clips, and dashes. A curve that turns back at its end or is too fine for one step keeps its caps and joins.
+- `GrowingScratch`, storage for `fill` and `stroke` that grows with an allocator within `GrowingScratch.Limits`. It accepts finite coordinates; curves past 2^40 lose precision and dashed curves past about 10^10 return `error.PathCapacity`. Initialize it with `GrowingScratch.init(gpa, limits)`; partial literals are invalid because every field is required.
+- `GlyphScratch`, storage for `Glyph` that grows with an allocator. Initialize empty storage with `GlyphScratch.init()`; `.{}` is invalid because every field is required.
+- `Glyph.finish` returns `error.OutlineTooComplex` when an outline's edge count plus x and y extent exceeds 1,048,576.
 - `Join.miter_clip`, which cuts a miter off at the limit. Add a case where you `switch` over `Join`.
-- `fillRows` and `strokeRows`, which give the coverage of `fill` and `stroke` one row at a time and skip what is not covered. They need a `GrowingScratch`.
-- `Workspace` and `GlyphScratch` have a new field, so `Workspace` grows by a bit for each column.
+- `fillRows` and `strokeRows`, which give the coverage of `fill` and `stroke` one row at a time and skip rows without coverage. They need a `GrowingScratch`.

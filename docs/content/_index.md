@@ -12,7 +12,7 @@ raster paints the glyphs, icons, and canvas paths of [Framezero](https://tangled
 - [Strokes](#strokes): `stroke` paints an outline from a `Pen` with caps, joins, a miter limit that bevels or clips, and dashes.
 - [Storage](#storage): `Scratch` holds 512 commands, 2,048 edges, and masks up to 256 x 256; `Workspace` changes the limits, and `GrowingScratch` grows with an allocator under `GrowingScratch.Limits`.
 - [Row streaming](#row-streaming): `fillRows` and `strokeRows` give the same coverage one row at a time, skipping empty rows, with a `GrowingScratch` and no mask.
-- [Glyphs](#glyphs): `Glyph` integrates the exact area of a nonzero outline instead of sampling it, and `GlyphScratch` is storage that grows with an allocator.
+- [Glyphs](#glyphs): `Glyph` integrates the exact area of a nonzero outline, falling back to 32-strip sampling when the sweep hits a limit; `GlyphScratch` is storage that grows with an allocator.
 - [Limits](#limits): the commands, clipping, and storage bounds that raster enforces.
 
 The [API reference](api/) documents every public symbol.
@@ -188,11 +188,11 @@ Every draw call borrows its storage from the caller. Reuse one scratch across ca
 
 ## Growing storage
 
-`GrowingScratch` takes paths and masks without fixed capacity. Create it with `GrowingScratch.init(gpa, limits)`, free it with `deinit()`, and pass `&scratch` to `fill` or `stroke`. It paints the same bytes as a `Workspace` that holds the path. Above 65,535 edges it leaves out what does not reach the mask, so what lies outside the mask costs little.
+`GrowingScratch` takes paths and masks without fixed capacity. Create it with `GrowingScratch.init(gpa, limits)`, free it with `deinit()`, and pass `&scratch` to `fill` or `stroke`. It paints the same bytes as a `Workspace` that holds the path. Above 65,535 edges it leaves out what does not reach the mask, so what lies outside the mask costs little. It accepts finite coordinates only; curves past 2^40 lose precision, and dashed curves past about 10^10 return `error.PathCapacity`.
 
 `GrowingScratch.Limits` bounds each call:
 
-- `edges` defaults to `1 << 20` and counts flattened edges that reach a row of the mask. It bounds memory: each edge takes up to 160 bytes, beside 132 bytes per mask row and 16 per column.
+- `edges` defaults to `1 << 20` and counts flattened edges that reach a row of the mask. The check runs after flattening, so one curve can allocate up to 12,288 pieces first. Each counted edge takes up to 160 bytes, beside 132 bytes per mask row and 16 per column.
 - `work` defaults to `1 << 24` and bounds time. Every piece of a curve or round join, every dash, and every row that an edge crosses counts as one.
 
 A call that needs more returns `error.PathCapacity` and paints nothing. Change `limits` between calls. `edge_count` and `travel` report the edges and rows crossed by the last path.
@@ -301,7 +301,9 @@ raster enforces these bounds and leaves out these operations. Each limit returns
 
 - Glyph clipping: `Glyph` takes the complete control box, and rejects points outside it or a smaller mask with `error.InvalidPath` and `error.InvalidMask`. Use `fill` for clipped paths.
 - Fixed bounded storage: `Scratch` returns `error.PathCapacity` for more than 512 commands or 2,048 flattened edges, and `error.InvalidMask` for masks past 256 x 256. `Workspace` sets other fixed limits.
-- Unbounded `GrowingScratch` calls: a call that needs more than `limits.edges` covered edges or `limits.work` work returns `error.PathCapacity` before painting.
+- Unbounded `GrowingScratch` calls: a call that needs more than `limits.edges` covered edges or `limits.work` work returns `error.PathCapacity` before painting. The edge check runs after flattening, so one curve can allocate up to 12,288 pieces first.
+- Distant curves: `GrowingScratch` accepts finite coordinates, but curves past 2^40 lose precision and dashed curves past about 10^10 return `error.PathCapacity`.
+- Complex glyph outlines: `Glyph.finish` returns `error.OutlineTooComplex` when the edge count plus x and y extent exceeds 1,048,576.
 - Unbounded `GlyphScratch`: it holds up to `GlyphScratch.edges_max` (65,535) edges and masks up to `GlyphScratch.side_max` (2,047) per side; `reserve` returns `error.PathCapacity` and `error.InvalidMask` past those limits.
 - Arc or conic commands: `Command` holds `move`, `line`, `quad`, `cubic`, and `close`.
 - Dash validation: every length must be nonnegative and finite, and `dash_offset` must be finite. Otherwise `stroke` returns `error.InvalidPath`.

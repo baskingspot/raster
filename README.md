@@ -30,14 +30,16 @@ try raster.fill(&scratch, &.{
 - [Strokes](https://baskingspot.dev/raster/#strokes): `stroke` paints an outline from a `Pen` with caps, joins, a miter limit that bevels or clips, and dashes.
 - [Storage](https://baskingspot.dev/raster/#storage): `Scratch` holds 512 commands, 2,048 edges, and masks up to 256 x 256; `Workspace` changes the limits, and `GrowingScratch` grows with an allocator under `GrowingScratch.Limits`.
 - [Row streaming](https://baskingspot.dev/raster/#row-streaming): `fillRows` and `strokeRows` give the same coverage one row at a time, skipping empty rows, with a `GrowingScratch` and no mask.
-- [Glyphs](https://baskingspot.dev/raster/#glyphs): `Glyph` integrates the exact area of a nonzero outline instead of sampling it, and `GlyphScratch` is storage that grows with an allocator.
+- [Glyphs](https://baskingspot.dev/raster/#glyphs): `Glyph` integrates the exact area of a nonzero outline, falling back to 32-strip sampling when the sweep hits a limit; `GlyphScratch` is storage that grows with an allocator.
 
 Not implemented:
 
 - Glyph clipping: `Glyph` takes the complete control box, and rejects points outside it or a smaller mask with `error.InvalidPath` and `error.InvalidMask`. Use `fill` for clipped paths.
 - Fixed bounded storage: `Scratch` returns `error.PathCapacity` for more than 512 commands or 2,048 flattened edges, and `error.InvalidMask` for masks past 256 x 256. `Workspace` sets other fixed limits.
-- Unbounded `GrowingScratch` calls: a call that needs more than `limits.edges` covered edges or `limits.work` work returns `error.PathCapacity` before painting.
+- Unbounded `GrowingScratch` calls: a call that needs more than `limits.edges` covered edges or `limits.work` work returns `error.PathCapacity` before painting. The edge check runs after flattening, so one curve can allocate up to 12,288 pieces first.
+- Distant curves: `GrowingScratch` accepts finite coordinates, but curves past 2^40 lose precision and dashed curves past about 10^10 return `error.PathCapacity`.
 - Unbounded `GlyphScratch`: it holds up to `GlyphScratch.edges_max` (65,535) edges and masks up to `GlyphScratch.side_max` (2,047) per side; `reserve` returns `error.PathCapacity` and `error.InvalidMask` past those limits.
+- Complex glyph outlines: `Glyph.finish` returns `error.OutlineTooComplex` when the edge count plus x and y extent exceeds 1,048,576.
 - Arc or conic commands: `Command` holds `move`, `line`, `quad`, `cubic`, and `close`.
 
 ## Install
