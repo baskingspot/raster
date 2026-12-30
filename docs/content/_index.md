@@ -24,7 +24,7 @@ The [API reference](api/) documents every public symbol.
 Add the package to `build.zig.zon`:
 
 ```sh
-zig fetch --save git+https://github.com/baskingspot/raster
+zig fetch --save https://baskingspot.dev/raster/v0.1.0.tar.gz
 ```
 
 Then wire the module in `build.zig`:

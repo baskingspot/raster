@@ -5,6 +5,8 @@ All notable changes to raster are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 
 - `fill`, `stroke`, and `Glyph` paint paths into 8-bit coverage masks with no C. `fill` and `stroke` sample 32 strips per row; fills use nonzero or even-odd winding; strokes have caps, joins, a miter limit that bevels or clips, and dashes. A curve that turns back at its end or is too fine for one step keeps its caps and joins.

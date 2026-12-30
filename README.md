@@ -45,7 +45,7 @@ Not implemented:
 ## Install
 
 ```sh
-zig fetch --save git+https://github.com/baskingspot/raster
+zig fetch --save https://baskingspot.dev/raster/v0.1.0.tar.gz
 ```
 
 Add the module in `build.zig`:
