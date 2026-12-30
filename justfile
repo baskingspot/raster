@@ -49,4 +49,4 @@ fmt:
 
 [doc("Everything CI runs")]
 [group("ci")]
-ci: test lint
+ci: test oracle bench-smoke lint
