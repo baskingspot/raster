@@ -269,7 +269,7 @@ try std.testing.expectEqual(@as(usize, 4), count);
 
 `Glyph.init(scratch, left, top)` streams closed contours into a `Scratch` or `GlyphScratch` for a glyph whose control box starts at `(left, top)`. Call `appendBounded` with the same `Command` values. Every contour starts with `move` and ends with `close`, and every point must lie within `GlyphScratch.side_max` (2,047) pixels of `(left, top)` on both axes. Open contours and points outside that box return `error.InvalidPath`; too many flattened edges return `error.PathCapacity`. Keep the scratch exclusive until `finish`.
 
-`GlyphScratch` is storage for glyphs that grows with an allocator. Call `reserve(gpa, edge_count, width, height)` before `Glyph.init`, and `deinit(gpa)` when finished. It holds up to `GlyphScratch.edges_max` (65,535) edges and masks up to `GlyphScratch.side_max` (2,047) per side. `reserve` returns `error.PathCapacity` above the edge limit and `error.InvalidMask` above a side limit. Contents do not survive a resize, so start the glyph again after `reserve` grows the storage.
+`GlyphScratch` is storage for glyphs that grows with an allocator. Create it with `GlyphScratch.init()`, call `reserve(gpa, edge_count, width, height)` before `Glyph.init`, and `deinit(gpa)` when finished. It holds up to `GlyphScratch.edges_max` (65,535) edges and masks up to `GlyphScratch.side_max` (2,047) per side. `reserve` returns `error.PathCapacity` above the edge limit and `error.InvalidMask` above a side limit. Contents do not survive a resize, so start the glyph again after `reserve` grows the storage.
 
 ## Finish the mask
 
@@ -278,7 +278,10 @@ try std.testing.expectEqual(@as(usize, 4), count);
 `finish` returns `error.InvalidMask` when the mask exceeds the reserved width or height, when `pixels.len` does not equal `width * height`, or when a point lies outside `(width, height)`. It returns `error.InvalidPath` when a contour is open or when `finish` runs twice. `finish` returns `error.OutlineTooComplex` when the edge count plus the total x and y extent of its edges exceeds 1,048,576, before writing any pixel.
 
 ```zig
-var scratch: raster.Scratch = undefined;
+const gpa = std.testing.allocator;
+var scratch: raster.GlyphScratch = .init();
+defer scratch.deinit(gpa);
+try scratch.reserve(gpa, 64, 8, 8);
 var glyph: raster.Glyph = .init(&scratch, 0, 0);
 try glyph.appendBounded(.{ .move = .{ .x = 1, .y = 1 } });
 try glyph.appendBounded(.{ .line = .{ .x = 7, .y = 1 } });

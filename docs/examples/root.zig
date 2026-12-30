@@ -168,16 +168,10 @@ test "glyph integrates a closed square" {
 }
 
 test "GlyphScratch reserves storage for a glyph" {
-    var scratch: raster.GlyphScratch = .{
-        .edges = &.{},
-        .heads = &.{},
-        .breaks = &.{},
-        .crossings = &.{},
-        .coverage = &.{},
-        .touched = &.{},
-    };
-    defer scratch.deinit(testing.allocator);
-    try scratch.reserve(testing.allocator, 64, 8, 8);
+    const gpa = testing.allocator;
+    var scratch: raster.GlyphScratch = .init();
+    defer scratch.deinit(gpa);
+    try scratch.reserve(gpa, 64, 8, 8);
     var glyph: raster.Glyph = .init(&scratch, 0, 0);
     try glyph.appendBounded(.{ .move = .{ .x = 1, .y = 1 } });
     try glyph.appendBounded(.{ .line = .{ .x = 7, .y = 1 } });
@@ -185,7 +179,8 @@ test "GlyphScratch reserves storage for a glyph" {
     try glyph.appendBounded(.{ .line = .{ .x = 1, .y = 7 } });
     try glyph.appendBounded(.close);
     var pixels: [8 * 8]u8 = undefined;
-    try testing.expect(try glyph.finish(&scratch, &pixels, 8, 8));
+    const exact = try glyph.finish(&scratch, &pixels, 8, 8);
+    try testing.expect(exact);
     try testing.expectEqual(@as(u8, 255), pixels[4 * 8 + 4]);
     try testing.expectEqual(@as(u8, 0), pixels[0]);
 }
