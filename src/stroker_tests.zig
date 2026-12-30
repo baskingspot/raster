@@ -568,6 +568,21 @@ test "a hairpin tighter than the finest step still sweeps a wide nib" {
     }
 }
 
+test "a curve that swings away and back within one step sweeps a wide nib" {
+    var scratch: raster.Scratch = undefined;
+    var pixels: [24 * 24]u8 = undefined;
+    const mask: raster.Mask = .{ .pixels = &pixels, .width = 24, .height = 24, .stride = 24 };
+    try raster.stroke(&scratch, &.{
+        .{ .move = point(12.13, 12.6) },
+        .{ .cubic = .{
+            .control1 = point(10.89, 10.87),
+            .control2 = point(12.26, 12.68),
+            .to = point(10.75, 10.84),
+        } },
+    }, .{ .matrix = .{ 6, 0, 0, 6 } }, mask);
+    try testing.expectEqual(255, pixels[11 * 24 + 6]);
+}
+
 test "a malformed stroke is InvalidPath for any nib" {
     var scratch: raster.Scratch = undefined;
     var pixels: [1]u8 = .{42};

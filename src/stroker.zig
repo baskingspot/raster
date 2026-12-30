@@ -557,6 +557,21 @@ fn Stroker(comptime Edges: type) type {
                         next = last;
                     }
                     if (part > 1 and dot(self.direction, next) < self.turn_min) continue;
+                    // The ends of a step can agree while the path swings away and back.
+                    if (part > 1 and !is_gentle) {
+                        const middle = (@as(f64, @floatFromInt(done)) +
+                            @as(f64, @floatFromInt(part)) / 2) /
+                            @as(f64, @floatFromInt(total));
+                        const ms = splat(middle);
+                        const mu = splat(1 - middle);
+                        const velocity = mu * mu * (a - start) +
+                            (mu + mu) * ms * (b - a) + ms * ms * (end - b);
+                        if (self.along(velocity)) |halfway| {
+                            const stray = halfway - (self.direction + next) * splat(0.5);
+                            // 1/32 pixel at the tip of the nib.
+                            if (lengthOf(stray) > 4 * self.bow_max) continue;
+                        }
+                    }
                     // Give back the area that long pieces lose.
                     if (done + part != total and is_gentle) {
                         const step = @as(f64, @floatFromInt(part)) / @as(f64, @floatFromInt(total));
