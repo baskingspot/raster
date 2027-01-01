@@ -10,7 +10,8 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const math = std.math;
-const Allocator = std.mem.Allocator;
+const mem = std.mem;
+const Allocator = mem.Allocator;
 const testing = std.testing;
 const builtin = @import("builtin");
 
@@ -117,7 +118,7 @@ const Changes = struct {
         if (pixels.len > 16) return @memset(pixels, level);
         for (pixels) |*pixel| {
             pixel.* = level;
-            std.mem.doNotOptimizeAway({});
+            mem.doNotOptimizeAway({});
         }
     }
 
@@ -352,7 +353,7 @@ pub const GrowingScratch = struct {
         const columns = @max(self.coverage.len, width + 1);
         const active = @max(self.crossings.len, self.edges.len);
         const Item = @TypeOf(self.crossings[0]);
-        const strips = std.mem.alignForward(usize, strip_rows * (samples + 1), 2) * @sizeOf(u32);
+        const strips = mem.alignForward(usize, strip_rows * (samples + 1), 2) * @sizeOf(u32);
         const pixels = columns * @sizeOf(Column);
         const sorted = active * @sizeOf(Item);
         const words = Changes.words(columns) * @sizeOf(Changes.Word);
@@ -739,7 +740,7 @@ fn distribute(scratch: anytype, edges: anytype, box: Box) Sampled(@TypeOf(scratc
         ) << @truncate(end);
     }
     const rows = travel / samples;
-    if (comptime growing) {
+    if (growing) {
         try scratch.admit(visible, rows);
         Changes.of(scratch, box.width).clear();
         return @intCast(rows);
@@ -980,7 +981,7 @@ fn ordered(items: anytype) bool {
         items[j] = item;
         if (i - j > shifts) {
             @branchHint(.cold);
-            @call(.never_inline, std.mem.sortUnstable, .{ Item, items, {}, Item.before });
+            @call(.never_inline, mem.sortUnstable, .{ Item, items, {}, Item.before });
             break;
         }
         shifts -= i - j;
@@ -1113,7 +1114,7 @@ test "nested contours distinguish parity, reinforcement and cancellation" {
     try testing.expectEqualSlices(u8, &.{ 255, 255, 255 }, &pixels);
     try fill(&scratch, &path, .even_odd, mask);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 255 }, &pixels);
-    std.mem.swap(Command, &path[6], &path[8]);
+    mem.swap(Command, &path[6], &path[8]);
     try fill(&scratch, &path, .nonzero, mask);
     try testing.expectEqualSlices(u8, &.{ 255, 0, 255 }, &pixels);
 }
@@ -1615,9 +1616,9 @@ const Departures = struct {
 fn sweepRows(scratch: anytype, edges: []Edge, mask: Mask) bool {
     var storage: [active_max]Boundary = undefined;
     var active: std.ArrayList(Boundary) = .initBuffer(&storage);
-    const columns = std.mem.bytesAsSlice(
+    const columns = mem.bytesAsSlice(
         i64,
-        std.mem.sliceAsBytes(scratch.coverage[0 .. mask.width + 1]),
+        mem.sliceAsBytes(scratch.coverage[0 .. mask.width + 1]),
     );
     var budget: usize = visits_max;
     var departures: Departures = .{};
@@ -1991,7 +1992,7 @@ test "glyph workspace samples the last pixel at its exact edge and size limits" 
     defer gpa.free(pixels);
     try testing.expect(!try g.finish(&scratch, pixels, side, side));
     try testing.expectEqual(128, pixels[pixels.len - 1]);
-    try testing.expect(std.mem.allEqual(u8, pixels[0 .. pixels.len - 1], 0));
+    try testing.expect(mem.allEqual(u8, pixels[0 .. pixels.len - 1], 0));
 }
 
 test "an outline far longer than any glyph fails before it paints" {
@@ -2009,7 +2010,7 @@ test "an outline far longer than any glyph fails before it paints" {
     }
     try g.appendBounded(.close);
     try testing.expectError(error.OutlineTooComplex, g.finish(&scratch, pixels, side, side));
-    try testing.expect(std.mem.allEqual(u8, pixels, 7));
+    try testing.expect(mem.allEqual(u8, pixels, 7));
 }
 
 test "exceeding the active limit restarts from row zero" {
@@ -2090,13 +2091,13 @@ test "a growing scratch paints the same bytes as a workspace" {
             try strokeRows(&growing, commands, pen, box);
         var next: usize = 0;
         while (rows.next()) |row| : (next = row.y + 1) {
-            try testing.expect(std.mem.allEqual(u8, pixels[0][next * 33 .. row.y * 33], 0));
+            try testing.expect(mem.allEqual(u8, pixels[0][next * 33 .. row.y * 33], 0));
             const whole = pixels[0][row.y * 33 ..][0..33];
-            try testing.expect(std.mem.allEqual(u8, whole[0..row.x], 0));
+            try testing.expect(mem.allEqual(u8, whole[0..row.x], 0));
             try testing.expectEqualSlices(u8, whole[row.x..][0..row.levels.len], row.levels);
-            try testing.expect(std.mem.allEqual(u8, whole[row.x + row.levels.len ..], 0));
+            try testing.expect(mem.allEqual(u8, whole[row.x + row.levels.len ..], 0));
         }
-        try testing.expect(std.mem.allEqual(u8, pixels[0][next * 33 ..], 0));
+        try testing.expect(mem.allEqual(u8, pixels[0][next * 33 ..], 0));
     }
 }
 
@@ -2129,7 +2130,7 @@ test "a growing scratch takes more edges and a larger mask than 16 bits count" {
         try testing.expectEqual(@as(u8, if (i % 2 == 0) 128 else 0), pixel);
 
     // The storage is there now, and a limit still applies to it.
-    var none_left = testing.FailingAllocator.init(gpa, .{ .fail_index = 0 });
+    var none_left: testing.FailingAllocator = .init(gpa, .{ .fail_index = 0 });
     scratch.gpa = none_left.allocator();
     try fill(&scratch, path.items, .nonzero, mask);
     scratch.gpa = gpa;
@@ -2142,7 +2143,7 @@ test "a growing scratch takes more edges and a larger mask than 16 bits count" {
         scratch.limits = limits;
         try testing.expectError(error.PathCapacity, fill(&scratch, path.items, .nonzero, mask));
     }
-    try testing.expect(std.mem.allEqual(u8, pixels, 7));
+    try testing.expect(mem.allEqual(u8, pixels, 7));
     scratch.limits = .{ .edges = width * height, .work = width * height };
     try fill(&scratch, path.items, .nonzero, mask);
 }
@@ -2155,7 +2156,7 @@ test "a failed allocation leaves the mask and a growing scratch intact" {
         .{ .line = point(0, 2) }, .close,
     };
     for (0..2) |fail_index| {
-        var failing = testing.FailingAllocator.init(testing.allocator, .{
+        var failing: testing.FailingAllocator = .init(testing.allocator, .{
             .fail_index = fail_index,
         });
         var scratch: GrowingScratch = .init(failing.allocator(), .{});

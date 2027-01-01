@@ -138,7 +138,7 @@ pub fn outline(edges: anytype, commands: []const Command, pen: Pen) !void {
         .bow_max = arc_tolerance / radius,
         // Rounding to f32 moves a point by 2^-24 of it. Each side before adds to that.
         .slack = 1.0 / @as(f64, 1 << 20) / radius,
-        .cull = if (comptime growing) .{ .period = period, .radius = radius },
+        .cull = if (growing) .{ .period = period, .radius = radius },
     };
     for (commands) |command| {
         if (command != .move and self.state == .idle) return error.InvalidPath;
