@@ -96,6 +96,11 @@ Mark each column where the coverage of a row changes, and visit only those. The
 pixels between two of them have one level, so a run of them costs a `memset`. A
 wide shape then takes as long as its outline, not as its box.
 
+A long line of text can put most crossings outside the mask.
+The row scan keeps every edge for the limits, the vertex events and the winding number.
+At a single sample, only the crossings inside the mask need their exact order.
+For two or more samples, even distant crossings can split the group and change the last bit of coverage.
+
 A renderer that blends a shape needs its coverage once, row by row. `fillRows`
 hands out the row it has just made, so the renderer neither holds a mask as large
 as the shape nor looks for the parts that are not empty. All errors come before

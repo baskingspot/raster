@@ -722,7 +722,11 @@ fn distribute(scratch: anytype, edges: anytype, box: Box) Sampled(@TypeOf(scratc
     @memset(scratch.breaks[0..box.height], 0);
     var travel: u64 = 0;
     var visible: usize = 0;
-    for (edges, 0..) |*edge, index| {
+    // Prepend in reverse so that glyphs on one line enter in path order.
+    var index = edges.len;
+    while (index != 0) {
+        index -= 1;
+        const edge = &edges[index];
         const range = sampleRange(Index, .{ edge.low[1], edge.high[1] }, top, box.height);
         const start = range[0];
         const end = range[1];
@@ -926,7 +930,12 @@ fn scanRow(
                 active.items[i].x = x;
                 i += 1;
             }
-            if (inversions == 0 or ordered(active.items)) break;
+            if (inversions == 0) break;
+            if (end == sample + 1 and active.items.len > 24) {
+                orderStrip(active.items, left, pixels.len);
+                break;
+            }
+            if (ordered(active.items)) break;
             assert(end > sample + 1);
             end = (sample + end) / 2;
             breaks |= @as(u32, 1) << @intCast(end);
@@ -962,6 +971,33 @@ fn ceil(x: Vec) Vec {
 fn newCrossing(scratch: anytype, index: anytype) CrossingOf(@TypeOf(index)) {
     const edge = scratch.edges[index];
     return .{ .x = undefined, .index = index, .end = edge.end, .delta = edge.delta };
+}
+
+/// At a single midpoint nothing can cross before the last sample.
+/// Keep the winding on each side but sort only what the mask sees.
+fn orderStrip(items: anytype, left: f64, width: usize) void {
+    const first = partition(items, left);
+    const right = left + @as(f64, @floatFromInt(width));
+    const count = partition(items[first..], right);
+    if (count > 1) _ = ordered(items[first..][0..count]);
+}
+
+/// Put crossings to the left of x first. Keep the entries for later strips.
+fn partition(items: anytype, x: f64) usize {
+    var i: usize = 0;
+    var end = items.len;
+    while (i < end) {
+        if (items[i].x[0] < x) {
+            i += 1;
+        } else {
+            end -= 1;
+            if (items[end].x[0] < x) {
+                mem.swap(@TypeOf(items[0]), &items[i], &items[end]);
+                i += 1;
+            }
+        }
+    }
+    return i;
 }
 
 fn ordered(items: anytype) bool {
@@ -1003,6 +1039,9 @@ fn addSpans(changes: Changes, origin: f64, crossings: anytype, rule: Rule, n: f6
         const a = crossings[start].x;
         const b = crossings[i + 1].x;
         start = i + 2;
+        // The order at both ends is known at least up to the clip.
+        if (a[0] >= limit and a[1] >= limit) return;
+        if (b[0] <= origin and b[1] <= origin) continue;
 
         // Process both sides together when each stays in one column. The
         // crossings are ordered at both endpoints, so only the outer bounds matter.
@@ -2213,6 +2252,66 @@ test "a growing scratch clips fills that reach any distance" {
         const path = [_]Command{ .{ .move = point(0, 0) }, .{ .line = point(1, bad) }, .close };
         try testing.expectError(error.InvalidPath, fill(&scratch, &path, .nonzero, mask));
     }
+}
+
+test "spans beside the mask leave even the first and last columns untouched" {
+    var scratch: Scratch = undefined;
+    const changes: Changes = .of(&scratch, 4);
+    changes.clear();
+    var crossings: [4]Crossing = undefined;
+    for (&crossings, [_]f64{ -7, -3, 5, 9 }, 0..) |*crossing, x, i| {
+        crossing.x = .{ x, x + 1 };
+        crossing.delta = if (i % 2 == 0) 1 else -1;
+    }
+    addSpans(changes, 0, &crossings, .nonzero, samples);
+    try testing.expectEqual(0, changes.touched[0]);
+}
+
+test "a crowded row keeps the winding from both sides and edges that enter the next row" {
+    const inside = [_]Command{
+        .{ .move = point(-8, -1) },   .{ .line = point(8, -1) },   .{ .line = point(8, 1) },
+        .{ .line = point(-8, 1) },    .close,                      .{ .move = point(3.5, -1) },
+        .{ .line = point(4.75, -1) }, .{ .line = point(0.75, 1) }, .{ .line = point(-0.5, 1) },
+        .close,
+    };
+    // A vertex ends every strip of the first row. Neither side reaches the mask.
+    var path: [inside.len + 5 * samples]Command = undefined;
+    @memcpy(path[0..inside.len], &inside);
+    for (0..samples) |i| {
+        const distance: f32 = @floatFromInt(12 + i);
+        const x = if (i % 2 == 0) -distance else distance;
+        const y = @as(f32, @floatFromInt(i + 1)) / samples - 1;
+        path[inside.len + 5 * i ..][0..5].* = .{
+            .{ .move = point(x, -1) },    .{ .line = point(x + 1, -1) },
+            .{ .line = point(x + 1, y) }, .{ .line = point(x, y) },
+            .close,
+        };
+    }
+    const box: Box = .{ .width = 4, .height = 2, .left = -2, .top = -1 };
+    const edges = 4 + 2 * samples;
+    const travel = 8 + samples + 1;
+    var growing: GrowingScratch = .init(testing.allocator, .{ .edges = edges, .work = travel });
+    defer growing.deinit();
+    var fixed: Scratch = undefined;
+    for ([_]Rule{ .nonzero, .even_odd }) |rule| {
+        var expected: [8]u8 = undefined;
+        var mask = box.mask();
+        mask.pixels = &expected;
+        try fill(&fixed, &inside, rule, mask);
+        var rows = try fillRows(&growing, &path, rule, box);
+        try testing.expectEqual(2 * edges, growing.edge_count);
+        try testing.expectEqual(travel, growing.travel);
+        var actual: [8]u8 = @splat(0);
+        while (rows.next()) |row| {
+            const start = row.y * 4 + row.x;
+            @memcpy(actual[start..][0..row.levels.len], row.levels);
+        }
+        try testing.expectEqualSlices(u8, &expected, &actual);
+    }
+    growing.limits.work -= 1;
+    try testing.expectError(error.PathCapacity, fillRows(&growing, &path, .nonzero, box));
+    growing.limits = .{ .edges = edges - 1, .work = travel };
+    try testing.expectError(error.PathCapacity, fillRows(&growing, &path, .nonzero, box));
 }
 
 test "rows skip a path beside the box and one that cancels" {

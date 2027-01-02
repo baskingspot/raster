@@ -5,6 +5,10 @@ All notable changes to raster are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `fillRows` and `strokeRows` skip spans outside the mask on long paths. The edge and work limits stay the same.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
